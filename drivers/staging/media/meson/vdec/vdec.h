@@ -194,6 +194,7 @@ enum amvdec_status {
  * @width: current picture width
  * @height: current picture height
  * @colorspace: current colorspace
+ * @bitdepth: current bitstream bit depth
  * @ycbcr_enc: current ycbcr_enc
  * @quantization: current quantization
  * @xfer_func: current transfer function
@@ -243,6 +244,7 @@ struct amvdec_session {
 	u32 width;
 	u32 height;
 	u32 colorspace;
+	u32 bitdepth;
 	u8 ycbcr_enc;
 	u8 quantization;
 	u8 xfer_func;
