@@ -779,6 +779,7 @@ codec_hevc_prepare_new_frame(struct amvdec_session *sess)
 
 	if (!vbuf) {
 		dev_err(sess->core->dev, "No dst buffer available\n");
+		kfree(new_frame);
 		return NULL;
 	}
 
