@@ -373,21 +373,34 @@ void amvdec_dst_buf_done_offset(struct amvdec_session *sess,
 	u64 timestamp = 0;
 	u32 vbuf_flags = 0;
 	unsigned long flags;
+	int expired = 0;
 
 	spin_lock_irqsave(&sess->ts_spinlock, flags);
 
 	/* Look for our vififo offset to get the corresponding timestamp. */
 	list_for_each_entry_safe(tmp, n, &sess->timestamps, list) {
-		if (tmp->offset > offset) {
+		s32 delta = (s32)(offset - tmp->offset);
+
+		if (delta < 0) {
 			/*
-			 * Delete any record that remained unused for 32 match
-			 * checks
+			 * Offsets reported by codecs can slightly trail the
+			 * queued packet start; allow up to 4 KiB of negative
+			 * wiggle room when no earlier entry matched. Stop
+			 * here so future entries are never aged out.
 			 */
-			if (tmp->used_count++ >= 32) {
-				list_del(&tmp->list);
-				kfree(tmp);
-			}
+			if (!match && delta > -(s32)SZ_4K)
+				match = tmp;
 			break;
+		}
+
+		/*
+		 * Delete any superseded past record that remained unused
+		 * for 32 match checks and account for its queued buffer.
+		 */
+		if (match && match->used_count++ >= 32) {
+			list_del(&match->list);
+			kfree(match);
+			expired++;
 		}
 
 		match = tmp;
@@ -404,6 +417,9 @@ void amvdec_dst_buf_done_offset(struct amvdec_session *sess,
 		kfree(match);
 	}
 	spin_unlock_irqrestore(&sess->ts_spinlock, flags);
+
+	if (expired)
+		atomic_sub(expired, &sess->esparser_queued_bufs);
 
 	dst_buf_done(sess, vbuf, field, timestamp, timecode, vbuf_flags);
 	if (match)
