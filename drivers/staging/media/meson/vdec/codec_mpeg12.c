@@ -4,6 +4,7 @@
  * Author: Maxime Jourdan <mjourdan@baylibre.com>
  */
 
+#include <linux/delay.h>
 #include <media/v4l2-mem2mem.h>
 #include <media/videobuf2-dma-contig.h>
 
@@ -40,6 +41,8 @@ struct codec_mpeg12 {
 	/* Buffer for the MPEG1/2 Workspace */
 	void	  *workspace_vaddr;
 	dma_addr_t workspace_paddr;
+	/* Track if we've already reported the resolution */
+	u32	  width, height;
 };
 
 static const u8 eos_sequence[SZ_1K] = { 0x00, 0x00, 0x01, 0xB7 };
@@ -127,6 +130,31 @@ static int codec_mpeg12_stop(struct amvdec_session *sess)
 	return 0;
 }
 
+static bool codec_mpeg12_src_change(struct amvdec_session *sess)
+{
+	struct amvdec_core *core = sess->core;
+	struct codec_mpeg12 *mpeg12 = sess->priv;
+	u32 width, height;
+
+	width = amvdec_read_dos(core, MREG_PIC_WIDTH);
+	height = amvdec_read_dos(core, MREG_PIC_HEIGHT);
+
+	if (!width || !height ||
+	    width > sess->fmt_out->max_width ||
+	    height > sess->fmt_out->max_height)
+		return false;
+
+	/* Report source change whenever dimensions change */
+	if (mpeg12->width != width || mpeg12->height != height) {
+		mpeg12->width = width;
+		mpeg12->height = height;
+		amvdec_src_change(sess, width, height, 8, 8);
+		return true;
+	}
+
+	return false;
+}
+
 static void codec_mpeg12_update_dar(struct amvdec_session *sess)
 {
 	struct amvdec_core *core = sess->core;
@@ -183,6 +211,24 @@ static irqreturn_t codec_mpeg12_threaded_isr(struct amvdec_session *sess)
 		field = (pic_info & PICINFO_TOP_FIRST) ?
 			V4L2_FIELD_INTERLACED_TB :
 			V4L2_FIELD_INTERLACED_BT;
+
+	/* Check for initial or mid-stream resolution change */
+	if (codec_mpeg12_src_change(sess)) {
+		codec_mpeg12_update_dar(sess);
+		if (sess->status == STATUS_NEEDS_RESUME) {
+			/*
+			 * Pause firmware and mask IRQ before userspace frees
+			 * and reallocates CAPTURE buffers so hardware cannot
+			 * DMA into freed canvases. Do not complete this frame
+			 * with the new dimensions or clear MREG_BUFFEROUT
+			 * until resume reconfigures canvases.
+			 */
+			amvdec_write_dos(core, ASSIST_MBOX1_MASK, 0);
+			amvdec_write_dos(core, MPSR, 0);
+			usleep_range(10, 20);
+			return IRQ_HANDLED;
+		}
+	}
 
 	codec_mpeg12_update_dar(sess);
 	buffer_index = ((reg & 0xf) - 1) & 7;
