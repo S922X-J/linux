@@ -245,6 +245,49 @@ static irqreturn_t codec_mpeg12_isr(struct amvdec_session *sess)
 	return IRQ_WAKE_THREAD;
 }
 
+static void codec_mpeg12_resume(struct amvdec_session *sess)
+{
+	struct amvdec_core *core = sess->core;
+	struct amvdec_buffer *tmp, *n;
+
+	/*
+	 * On the already-configured fast path (status != STATUS_NEEDS_RESUME),
+	 * existing canvases remain valid and firmware was never paused.
+	 */
+	if (sess->status != STATUS_NEEDS_RESUME)
+		return;
+
+	/* Drop any stale recycle requests from pre-reallocation buffers */
+	mutex_lock(&sess->bufs_recycle_lock);
+	list_for_each_entry_safe(tmp, n, &sess->bufs_recycle, list) {
+		list_del(&tmp->list);
+		kfree(tmp);
+	}
+	mutex_unlock(&sess->bufs_recycle_lock);
+
+	/*
+	 * Reconfigure canvas addresses with new capture buffer addresses
+	 * after a source change event triggered buffer reallocation.
+	 */
+	if (amvdec_set_canvases(sess, (u32[]){ AV_SCRATCH_0, 0 },
+				(u32[]){ 8, 0 })) {
+		amvdec_abort(sess);
+		return;
+	}
+
+	if (sess->pixfmt_cap == V4L2_PIX_FMT_NV12M)
+		amvdec_write_dos_bits(core, MDEC_PIC_DC_CTRL, BIT(17));
+	else
+		amvdec_clear_dos_bits(core, MDEC_PIC_DC_CTRL, BIT(17));
+
+	amvdec_write_dos(core, MREG_BUFFERIN, 0);
+	amvdec_write_dos(core, MREG_BUFFEROUT, 0);
+	amvdec_write_dos(core, MREG_CMD, (sess->width << 16) | sess->height);
+	amvdec_write_dos(core, ASSIST_MBOX1_CLR_REG, 1);
+	amvdec_write_dos(core, ASSIST_MBOX1_MASK, 1);
+	amvdec_write_dos(core, MPSR, 1);
+}
+
 struct amvdec_codec_ops codec_mpeg12_ops = {
 	.start = codec_mpeg12_start,
 	.stop = codec_mpeg12_stop,
@@ -253,4 +296,5 @@ struct amvdec_codec_ops codec_mpeg12_ops = {
 	.can_recycle = codec_mpeg12_can_recycle,
 	.recycle = codec_mpeg12_recycle,
 	.eos_sequence = codec_mpeg12_eos_sequence,
+	.resume = codec_mpeg12_resume,
 };

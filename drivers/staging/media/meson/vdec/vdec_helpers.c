@@ -197,6 +197,11 @@ int amvdec_set_canvases(struct amvdec_session *sess,
 	int i = 0;
 	int ret;
 
+	for (i = 0; i < sess->canvas_num; ++i)
+		meson_canvas_free(sess->core->canvas, sess->canvas_alloc[i]);
+	sess->canvas_num = 0;
+	i = 0;
+
 	v4l2_m2m_for_each_dst_buf(sess->m2m_ctx, buf) {
 		if (!reg_base[reg_base_cur])
 			return -EINVAL;
