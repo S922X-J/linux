@@ -271,6 +271,9 @@ static void drm_bridge_connector_reset(struct drm_connector *connector)
 		to_drm_bridge_connector(connector);
 
 	drm_atomic_helper_connector_reset(connector);
+	if (connector->state && connector->max_bpc_property)
+		connector->state->max_requested_bpc =
+			connector->max_bpc_property->values[1];
 	if (bridge_connector->bridge_hdmi)
 		__drm_atomic_helper_connector_hdmi_reset(connector,
 							 connector->state);
