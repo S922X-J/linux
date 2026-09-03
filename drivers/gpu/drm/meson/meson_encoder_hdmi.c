@@ -35,6 +35,16 @@
 #include "meson_venc.h"
 #include "meson_encoder_hdmi.h"
 
+static bool scrambled_deep = true;
+module_param(scrambled_deep, bool, 0644);
+MODULE_PARM_DESC(scrambled_deep,
+		 "Offer deep color above 340 MHz TMDS (default Y; N restricts to the unscrambled domain)");
+
+static bool deep_422;
+module_param(deep_422, bool, 0644);
+MODULE_PARM_DESC(deep_422,
+		 "Offer YUV422 above 8 bits (default N; it bypasses the deep-color clock gate)");
+
 struct meson_encoder_hdmi {
 	struct drm_encoder encoder;
 	struct drm_bridge bridge;
@@ -65,6 +75,45 @@ static void meson_encoder_hdmi_detach(struct drm_bridge *bridge)
 	encoder_hdmi->cec_notifier = NULL;
 }
 
+static bool meson_encoder_hdmi_fmt_is_420(u32 fmt)
+{
+	return fmt == MEDIA_BUS_FMT_UYYVYY8_0_5X24 ||
+	       fmt == MEDIA_BUS_FMT_UYYVYY10_0_5X30 ||
+	       fmt == MEDIA_BUS_FMT_UYYVYY12_0_5X36;
+}
+
+static bool meson_encoder_hdmi_fmt_is_422(u32 fmt)
+{
+	return fmt == MEDIA_BUS_FMT_UYVY8_1X16 ||
+	       fmt == MEDIA_BUS_FMT_UYVY10_1X20;
+}
+
+static unsigned int meson_encoder_hdmi_fmt_depth(u32 fmt)
+{
+	switch (fmt) {
+	case MEDIA_BUS_FMT_YUV10_1X30:
+	case MEDIA_BUS_FMT_UYVY10_1X20:
+	case MEDIA_BUS_FMT_UYYVYY10_0_5X30:
+		return 10;
+	case MEDIA_BUS_FMT_YUV12_1X36:
+	case MEDIA_BUS_FMT_UYYVYY12_0_5X36:
+		return 12;
+	default:
+		return 8;
+	}
+}
+
+static unsigned long long
+meson_encoder_hdmi_phy_freq(unsigned long long vclk_freq, u32 fmt)
+{
+	unsigned int depth = meson_encoder_hdmi_fmt_depth(fmt);
+
+	if (meson_encoder_hdmi_fmt_is_422(fmt) || depth == 8)
+		return vclk_freq * 10;
+
+	return DIV_ROUND_CLOSEST_ULL(vclk_freq * 10 * depth, 8);
+}
+
 static void meson_encoder_hdmi_set_vclk(struct meson_encoder_hdmi *encoder_hdmi,
 					const struct drm_display_mode *mode)
 {
@@ -78,11 +127,12 @@ static void meson_encoder_hdmi_set_vclk(struct meson_encoder_hdmi *encoder_hdmi,
 	vclk_freq = mode->clock * 1000ULL;
 
 	/* For 420, pixel clock is half unlike venc clock */
-	if (encoder_hdmi->output_bus_fmt == MEDIA_BUS_FMT_UYYVYY8_0_5X24)
+	if (meson_encoder_hdmi_fmt_is_420(encoder_hdmi->output_bus_fmt))
 		vclk_freq /= 2;
 
-	/* TMDS clock is pixel_clock * 10 */
-	phy_freq = vclk_freq * 10;
+	/* TMDS clock is pixel_clock * 10 (* depth/8 for deep color) */
+	phy_freq = meson_encoder_hdmi_phy_freq(vclk_freq,
+					       encoder_hdmi->output_bus_fmt);
 
 	if (!vic) {
 		meson_vclk_setup(priv, MESON_VCLK_TARGET_DMT, phy_freq,
@@ -99,7 +149,7 @@ static void meson_encoder_hdmi_set_vclk(struct meson_encoder_hdmi *encoder_hdmi,
 
 	/* VENC double pixels for 1080i, 720p and YUV420 modes */
 	if (meson_venc_hdmi_venc_repeat(vic) ||
-	    encoder_hdmi->output_bus_fmt == MEDIA_BUS_FMT_UYYVYY8_0_5X24)
+	    meson_encoder_hdmi_fmt_is_420(encoder_hdmi->output_bus_fmt))
 		venc_freq *= 2;
 
 	vclk_freq = max(venc_freq, hdmi_freq);
@@ -199,6 +249,8 @@ static void meson_encoder_hdmi_atomic_enable(struct drm_bridge *bridge,
 	struct drm_crtc_state *crtc_state;
 	struct drm_connector *connector;
 	bool yuv420_mode = false;
+	unsigned int depth;
+	u32 fmt, hs_flag;
 	int vic;
 
 	connector = drm_atomic_get_new_connector_for_encoder(state, bridge->encoder);
@@ -219,11 +271,12 @@ static void meson_encoder_hdmi_atomic_enable(struct drm_bridge *bridge,
 
 	dev_dbg(priv->dev, "\"%s\" vic %d\n", mode->name, vic);
 
-	if (encoder_hdmi->output_bus_fmt == MEDIA_BUS_FMT_UYYVYY8_0_5X24) {
+	if (meson_encoder_hdmi_fmt_is_420(encoder_hdmi->output_bus_fmt)) {
 		ycrcb_map = VPU_HDMI_OUTPUT_CRYCB;
 		yuv420_mode = true;
-	} else if (encoder_hdmi->output_bus_fmt == MEDIA_BUS_FMT_UYVY8_1X16)
+	} else if (meson_encoder_hdmi_fmt_is_422(encoder_hdmi->output_bus_fmt)) {
 		ycrcb_map = VPU_HDMI_OUTPUT_CRYCB;
+	}
 
 	/* VENC + VENC-DVI Mode setup */
 	meson_venc_hdmi_mode_set(priv, vic, ycrcb_map, yuv420_mode, mode);
@@ -231,17 +284,41 @@ static void meson_encoder_hdmi_atomic_enable(struct drm_bridge *bridge,
 	/* VCLK Set clock */
 	meson_encoder_hdmi_set_vclk(encoder_hdmi, mode);
 
-	if (encoder_hdmi->output_bus_fmt == MEDIA_BUS_FMT_UYYVYY8_0_5X24)
-		/* Setup YUV420 to HDMI-TX, no 10bit diphering */
-		writel_relaxed(2 | (2 << 2),
-			       priv->io_base + _REG(VPU_HDMI_FMT_CTRL));
-	else if (encoder_hdmi->output_bus_fmt == MEDIA_BUS_FMT_UYVY8_1X16)
-		/* Setup YUV422 to HDMI-TX, no 10bit diphering */
-		writel_relaxed(1 | (2 << 2),
-				priv->io_base + _REG(VPU_HDMI_FMT_CTRL));
+	/*
+	 * VPU_HDMI_FMT_CTRL: [1:0] chroma format (0 = 444, 1 = 422, 2 = 420),
+	 * [3:2] chroma downsampling (2 = average), [4] 12 to 10-bit dither,
+	 * [10] 12 to 10-bit rounding.
+	 * VPU_HDMI_DITH_CNTL: [4] 10 to 8-bit dither, [3:2] sync flags.
+	 */
+	depth = meson_encoder_hdmi_fmt_depth(encoder_hdmi->output_bus_fmt);
+
+	if (meson_encoder_hdmi_fmt_is_420(encoder_hdmi->output_bus_fmt))
+		fmt = 2;
+	else if (meson_encoder_hdmi_fmt_is_422(encoder_hdmi->output_bus_fmt))
+		fmt = 1;
 	else
-		/* Setup YUV444 to HDMI-TX, no 10bit diphering */
-		writel_relaxed(0, priv->io_base + _REG(VPU_HDMI_FMT_CTRL));
+		fmt = 0;
+
+	if (meson_vpu_is_compatible(priv, VPU_COMPATIBLE_G12A)) {
+		if (depth > 8) {
+			writel_relaxed(fmt | (2 << 2),
+				       priv->io_base + _REG(VPU_HDMI_FMT_CTRL));
+			hs_flag = (readl_relaxed(priv->io_base +
+						 _REG(VPU_HDMI_SETTING)) >> 2) & 0x3;
+			writel_bits_relaxed(0x3 << 2, 0,
+					    priv->io_base + _REG(VPU_HDMI_SETTING));
+			writel_bits_relaxed(BIT(4) | (0x3 << 2), hs_flag << 2,
+					    priv->io_base + _REG(VPU_HDMI_DITH_CNTL));
+		} else {
+			writel_relaxed(fmt | (2 << 2) | BIT(10),
+				       priv->io_base + _REG(VPU_HDMI_FMT_CTRL));
+			writel_bits_relaxed(BIT(4) | (0x3 << 2), BIT(4),
+					    priv->io_base + _REG(VPU_HDMI_DITH_CNTL));
+		}
+	} else {
+		writel_relaxed(fmt ? (fmt | (2 << 2)) : 0,
+			       priv->io_base + _REG(VPU_HDMI_FMT_CTRL));
+	}
 
 	dev_dbg(priv->dev, "%s\n", priv->venc.hdmi_use_enci ? "VENCI" : "VENCP");
 
@@ -268,6 +345,11 @@ static const u32 meson_encoder_hdmi_out_bus_fmts[] = {
 	MEDIA_BUS_FMT_YUV8_1X24,
 	MEDIA_BUS_FMT_UYVY8_1X16,
 	MEDIA_BUS_FMT_UYYVYY8_0_5X24,
+	MEDIA_BUS_FMT_YUV10_1X30,
+	MEDIA_BUS_FMT_UYVY10_1X20,
+	MEDIA_BUS_FMT_UYYVYY10_0_5X30,
+	MEDIA_BUS_FMT_YUV12_1X36,
+	MEDIA_BUS_FMT_UYYVYY12_0_5X36,
 };
 
 static u32 *
@@ -278,10 +360,68 @@ meson_encoder_hdmi_get_inp_bus_fmts(struct drm_bridge *bridge,
 					u32 output_fmt,
 					unsigned int *num_input_fmts)
 {
+	struct meson_encoder_hdmi *encoder_hdmi = bridge_to_meson_encoder_hdmi(bridge);
 	u32 *input_fmts = NULL;
 	int i;
 
 	*num_input_fmts = 0;
+
+	if (meson_encoder_hdmi_fmt_is_422(output_fmt) &&
+	    meson_encoder_hdmi_fmt_depth(output_fmt) > 8 && !deep_422)
+		return NULL;
+
+	if (meson_encoder_hdmi_fmt_depth(output_fmt) > 8 &&
+	    !meson_vpu_is_compatible(encoder_hdmi->priv, VPU_COMPATIBLE_G12A))
+		return NULL;
+
+	if (meson_encoder_hdmi_fmt_depth(output_fmt) > 8) {
+		const struct drm_display_mode *mode = &crtc_state->adjusted_mode;
+		const struct drm_display_info *info =
+			&conn_state->connector->display_info;
+		unsigned long long vclk_freq = mode->clock * 1000ULL;
+		unsigned long long phy_freq, venc_freq, hdmi_freq;
+		unsigned long long tmds_khz;
+		unsigned int max_tmds_khz =
+			(scrambled_deep && info->hdmi.scdc.scrambling.supported) ?
+			600000 : 340000;
+		int vic = drm_match_cea_mode(mode);
+
+		if (!vic)
+			return NULL;
+
+		/* For 420, pixel clock is half unlike venc clock */
+		if (meson_encoder_hdmi_fmt_is_420(output_fmt))
+			vclk_freq /= 2;
+
+		phy_freq = meson_encoder_hdmi_phy_freq(vclk_freq, output_fmt);
+
+		tmds_khz = div_u64(phy_freq, 10000);
+		if (info->max_tmds_clock &&
+		    info->max_tmds_clock < max_tmds_khz)
+			max_tmds_khz = info->max_tmds_clock;
+		if (tmds_khz > max_tmds_khz)
+			return NULL;
+
+		/* 480i/576i needs global pixel doubling */
+		if (mode->flags & DRM_MODE_FLAG_DBLCLK)
+			vclk_freq *= 2;
+
+		venc_freq = vclk_freq;
+		hdmi_freq = vclk_freq;
+
+		/* VENC double pixels for 1080i, 720p and YUV420 modes */
+		if (meson_venc_hdmi_venc_repeat(vic) ||
+		    meson_encoder_hdmi_fmt_is_420(output_fmt))
+			venc_freq *= 2;
+
+		vclk_freq = max(venc_freq, hdmi_freq);
+
+		if (!meson_encoder_hdmi_fmt_is_422(output_fmt) &&
+		    meson_vclk_vic_supported_freq(encoder_hdmi->priv,
+						  phy_freq,
+						  vclk_freq) != MODE_OK)
+			return NULL;
+	}
 
 	for (i = 0 ; i < ARRAY_SIZE(meson_encoder_hdmi_out_bus_fmts) ; ++i) {
 		if (output_fmt == meson_encoder_hdmi_out_bus_fmts[i]) {
@@ -457,7 +597,8 @@ int meson_encoder_hdmi_probe(struct meson_drm *priv)
 			drm_connector_attach_colorspace_property(meson_encoder_hdmi->connector);
 	}
 
-	drm_connector_attach_max_bpc_property(meson_encoder_hdmi->connector, 8, 8);
+	drm_connector_attach_max_bpc_property(meson_encoder_hdmi->connector, 8,
+					      meson_vpu_is_compatible(priv, VPU_COMPATIBLE_G12A) ? 12 : 8);
 
 	/* Handle this here until handled by drm_bridge_connector_init() */
 	meson_encoder_hdmi->connector->ycbcr_420_allowed = true;
