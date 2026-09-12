@@ -371,6 +371,11 @@ meson_encoder_hdmi_get_inp_bus_fmts(struct drm_bridge *bridge,
 		return NULL;
 
 	if (meson_encoder_hdmi_fmt_depth(output_fmt) > 8 &&
+	    !meson_vpu_is_compatible(encoder_hdmi->priv, VPU_COMPATIBLE_G12A) &&
+	    !meson_vpu_is_compatible(encoder_hdmi->priv, VPU_COMPATIBLE_GXM))
+		return NULL;
+
+	if (meson_encoder_hdmi_fmt_depth(output_fmt) > 10 &&
 	    !meson_vpu_is_compatible(encoder_hdmi->priv, VPU_COMPATIBLE_G12A))
 		return NULL;
 
@@ -598,7 +603,8 @@ int meson_encoder_hdmi_probe(struct meson_drm *priv)
 	}
 
 	drm_connector_attach_max_bpc_property(meson_encoder_hdmi->connector, 8,
-					      meson_vpu_is_compatible(priv, VPU_COMPATIBLE_G12A) ? 12 : 8);
+					      meson_vpu_is_compatible(priv, VPU_COMPATIBLE_G12A) ? 12 :
+					      meson_vpu_is_compatible(priv, VPU_COMPATIBLE_GXM) ? 10 : 8);
 
 	/* Handle this here until handled by drm_bridge_connector_init() */
 	meson_encoder_hdmi->connector->ycbcr_420_allowed = true;
