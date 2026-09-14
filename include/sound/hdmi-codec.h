@@ -129,6 +129,7 @@ struct hdmi_codec_pdata {
 	uint no_spdif_capture:1;
 	uint no_capture_mute:1;
 	int max_i2s_channels;
+	int max_spdif_channels;
 	void *data;
 };
 

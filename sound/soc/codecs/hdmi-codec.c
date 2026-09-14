@@ -1249,6 +1249,9 @@ static int hdmi_codec_probe(struct platform_device *pdev)
 
 	if (hcd->spdif) {
 		daidrv[i] = hdmi_spdif_dai;
+		if (hcd->max_spdif_channels)
+			daidrv[i].playback.channels_max =
+				hcd->max_spdif_channels;
 		if (hcd->no_spdif_playback)
 			memset(&daidrv[i].playback, 0,
 			       sizeof(daidrv[i].playback));
