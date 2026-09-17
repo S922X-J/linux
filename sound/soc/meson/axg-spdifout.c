@@ -58,6 +58,8 @@
 #define SPDIFOUT_CHSTSB			0x48
 #define SPDIFOUT_MUTE_VAL		0x4c
 
+#define SPDIFOUT_CH_MAX			8
+
 struct axg_spdifout {
 	struct regmap *map;
 	struct clk *mclk;
@@ -141,10 +143,11 @@ static int axg_spdifout_sample_fmt(struct snd_pcm_hw_params *params,
 		val = SPDIFOUT_CTRL0_MASK(0x1);
 		break;
 	case 2:
+	case 8:
 		val = SPDIFOUT_CTRL0_MASK(0x3);
 		break;
 	default:
-		dev_err(dai->dev, "too many channels for spdif dai: %u\n",
+		dev_err(dai->dev, "unsupported channel count for spdif dai: %u\n",
 			params_channels(params));
 		return -EINVAL;
 	}
@@ -208,12 +211,30 @@ static int axg_spdifout_set_chsts(struct snd_pcm_runtime *runtime,
 		return ret;
 	}
 
+	if ((cs[0] & IEC958_AES0_NONAUDIO) &&
+	    runtime->channels == 8 && runtime->rate == 192000) {
+		cs[3] = (cs[3] & ~IEC958_AES3_CON_FS) |
+			IEC958_AES3_CON_FS_768000;
+		cs[4] = (cs[4] & ~IEC958_AES4_CON_ORIGFS) |
+			IEC958_AES4_CON_ORIGFS_NOTID;
+	}
+
 	/* Program all 192 bits of channel status for channels A and B */
 	for (i = 0; i < AES_IEC958_STATUS_SIZE / 4; i++) {
 		val = cs[i * 4] | (cs[i * 4 + 1] << 8) |
 		      (cs[i * 4 + 2] << 16) | (cs[i * 4 + 3] << 24);
-		regmap_write(priv->map, SPDIFOUT_CHSTS0 + i * stride, val);
-		regmap_write(priv->map, SPDIFOUT_CHSTS6 + i * stride, val);
+		if (i == 0) {
+			val &= ~(IEC958_AES2_CON_CHANNEL << 16);
+			regmap_write(priv->map, SPDIFOUT_CHSTS0,
+				     val | ((1 << 4) << 16));
+			regmap_write(priv->map, SPDIFOUT_CHSTS6,
+				     val | ((2 << 4) << 16));
+		} else {
+			regmap_write(priv->map, SPDIFOUT_CHSTS0 + i * stride,
+				     val);
+			regmap_write(priv->map, SPDIFOUT_CHSTS6 + i * stride,
+				     val);
+		}
 	}
 
 	return 0;
@@ -224,11 +245,12 @@ static int axg_spdifout_hw_params(struct snd_pcm_substream *substream,
 				  struct snd_soc_dai *dai)
 {
 	struct axg_spdifout *priv = snd_soc_dai_get_drvdata(dai);
+	unsigned int channels = max(params_channels(params), 2u);
 	unsigned int rate = params_rate(params);
 	int ret;
 
-	/* 2 * 32bits per subframe * 2 channels = 128 */
-	ret = clk_set_rate(priv->mclk, rate * 128);
+	/* 2 clocks per bit * 32bits per subframe * one subframe per channel */
+	ret = clk_set_rate(priv->mclk, rate * 64 * channels);
 	if (ret) {
 		dev_err(dai->dev, "failed to set spdif clock\n");
 		return ret;
@@ -257,11 +279,24 @@ static int axg_spdifout_prepare(struct snd_pcm_substream *substream,
 	return 0;
 }
 
+static const unsigned int axg_spdifout_channels[] = { 1, 2, 8 };
+
+static const struct snd_pcm_hw_constraint_list axg_spdifout_channels_list = {
+	.list = axg_spdifout_channels,
+	.count = ARRAY_SIZE(axg_spdifout_channels),
+};
+
 static int axg_spdifout_startup(struct snd_pcm_substream *substream,
 				struct snd_soc_dai *dai)
 {
 	struct axg_spdifout *priv = snd_soc_dai_get_drvdata(dai);
 	int ret;
+
+	ret = snd_pcm_hw_constraint_list(substream->runtime, 0,
+					 SNDRV_PCM_HW_PARAM_CHANNELS,
+					 &axg_spdifout_channels_list);
+	if (ret < 0)
+		return ret;
 
 	/* Clock the spdif output block */
 	ret = clk_prepare_enable(priv->pclk);
@@ -409,7 +444,7 @@ static struct snd_soc_dai_driver axg_spdifout_dai_drv[] = {
 		.playback = {
 			.stream_name	= "Playback",
 			.channels_min	= 1,
-			.channels_max	= 2,
+			.channels_max	= SPDIFOUT_CH_MAX,
 			.rates		= (SNDRV_PCM_RATE_32000  |
 					   SNDRV_PCM_RATE_44100  |
 					   SNDRV_PCM_RATE_48000  |
