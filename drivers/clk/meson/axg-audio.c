@@ -8,6 +8,8 @@
 #include <linux/clk.h>
 #include <linux/clk-provider.h>
 #include <linux/init.h>
+#include <linux/log2.h>
+#include <linux/math.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
@@ -249,10 +251,378 @@ static const struct clk_parent_data mst_mux_parent_data[] = {
 	AUD_GATE(_name, _reg, 31, aud_##_name##_div,			\
 		 CLK_SET_RATE_PARENT)
 
-#define AUD_MST_MCLK_MUX(_name, _reg)					\
-	AUD_MST_MUX(_name, _reg, CLK_MUX_ROUND_CLOSEST)
-#define AUD_MST_MCLK_DIV(_name, _reg)					\
-	AUD_MST_DIV(_name, _reg, CLK_DIVIDER_ROUND_CLOSEST)
+#define AUD_MCLK_MUX_MAX	16
+
+struct aud_mclk_hifi_state {
+	struct clk_hw *muxes[AUD_MCLK_MUX_MAX];
+	bool claimed[AUD_MCLK_MUX_MAX];
+	unsigned int num_muxes;
+};
+
+static bool aud_mclk_parent_is_hifi(struct clk_hw *parent)
+{
+	return !strcmp(clk_hw_get_name(parent), "hifi_pll");
+}
+
+static bool aud_mclk_parent_is_gp0(struct clk_hw *parent)
+{
+	return !strcmp(clk_hw_get_name(parent), "gp0_pll");
+}
+
+static struct aud_mclk_hifi_state *aud_mclk_get_hifi_state(struct clk_hw *hw)
+{
+	struct device *dev = clk_hw_get_dev(hw);
+
+	return dev ? dev_get_drvdata(dev) : NULL;
+}
+
+static void aud_mclk_set_hifi_claim(struct clk_hw *mux, bool claimed)
+{
+	struct aud_mclk_hifi_state *state = aud_mclk_get_hifi_state(mux);
+	unsigned int i;
+
+	if (!state)
+		return;
+
+	for (i = 0; i < state->num_muxes; i++) {
+		if (state->muxes[i] == mux) {
+			state->claimed[i] = claimed;
+			return;
+		}
+	}
+}
+
+static bool aud_mclk_hifi_busy(struct clk_hw *mux, struct clk_hw *hifi_pll)
+{
+	struct aud_mclk_hifi_state *state = aud_mclk_get_hifi_state(mux);
+	unsigned int i;
+
+	if (clk_hw_is_prepared(hifi_pll))
+		return true;
+
+	if (!state)
+		return false;
+
+	for (i = 0; i < state->num_muxes; i++) {
+		if (state->muxes[i] == mux || !state->claimed[i])
+			continue;
+		if (clk_hw_get_parent(state->muxes[i]) == hifi_pll)
+			return true;
+	}
+
+	return false;
+}
+
+static bool aud_mclk_div_try_fixed(unsigned long prate,
+				   const struct clk_rate_request *req,
+				   unsigned long maxdiv,
+				   unsigned long *rate_out)
+{
+	unsigned long div_min = 1, div_max = maxdiv;
+	unsigned long div, now;
+
+	if (!prate)
+		return false;
+
+	if (req->max_rate)
+		div_min = max_t(unsigned long, 1,
+				DIV_ROUND_UP_ULL(prate, req->max_rate));
+	if (req->min_rate)
+		div_max = min_t(unsigned long, maxdiv, prate / req->min_rate);
+
+	if (div_min > div_max)
+		return false;
+
+	div = clamp_t(unsigned long, DIV_ROUND_CLOSEST_ULL(prate, req->rate),
+		      div_min, div_max);
+	now = DIV_ROUND_UP_ULL(prate, div);
+	if (now < req->min_rate || (req->max_rate && now > req->max_rate)) {
+		if (div < div_max)
+			now = DIV_ROUND_UP_ULL(prate, div + 1);
+		else if (div > div_min)
+			now = DIV_ROUND_UP_ULL(prate, div - 1);
+		if (now < req->min_rate ||
+		    (req->max_rate && now > req->max_rate))
+			return false;
+	}
+
+	*rate_out = now;
+	return true;
+}
+
+static int aud_mclk_div_determine_rate(struct clk_hw *hw,
+				       struct clk_rate_request *req)
+{
+	struct clk_regmap *clk = to_clk_regmap(hw);
+	struct clk_regmap_div_data *div_data = clk_get_regmap_div_data(clk);
+	struct clk_hw *mux = clk_hw_get_parent(hw);
+	unsigned long maxdiv = 1UL << div_data->width;
+	unsigned long best_rate = 0, best_prate = 0;
+	bool found = false, best_is_hifi = false;
+	unsigned int i;
+
+	if (!mux || !req->rate)
+		return -EINVAL;
+
+	for (i = 0; i < clk_hw_get_num_parents(mux); i++) {
+		struct clk_hw *parent = clk_hw_get_parent_by_index(mux, i);
+		unsigned long now;
+		bool hifi;
+
+		if (!parent || aud_mclk_parent_is_gp0(parent))
+			continue;
+
+		hifi = aud_mclk_parent_is_hifi(parent);
+
+		/*
+		 * Never retune hifi_pll while any consumer has it prepared or
+		 * another master clock mux has claimed it for a stream pending
+		 * prepare; treat a busy hifi_pll as a fixed-rate parent so
+		 * concurrent audio streams do not suffer PLL relock dropouts
+		 * or pitch corruption.
+		 */
+		if (!hifi || aud_mclk_hifi_busy(mux, parent)) {
+			unsigned long prate = clk_hw_get_rate(parent);
+
+			if (!aud_mclk_div_try_fixed(prate, req, maxdiv, &now))
+				continue;
+
+			if (!found ||
+			    abs_diff(now, req->rate) <
+			    abs_diff(best_rate, req->rate)) {
+				best_rate = now;
+				best_prate = prate;
+				best_is_hifi = hifi;
+				found = true;
+			}
+			continue;
+		}
+
+		/*
+		 * hifi_pll is idle: probe a tiny bounded set of dividers
+		 * starting at the PLL minimum rate instead of brute-forcing
+		 * all 65,536 16-bit dividers under clk_prepare_lock.
+		 */
+		{
+			unsigned long min_pll = clk_hw_round_rate(parent, 1);
+			unsigned long div_start, div_p2;
+			unsigned long divs[3];
+			unsigned int j, ndivs = 0;
+
+			if (!min_pll)
+				continue;
+
+			div_start = clamp_t(u64,
+					    DIV_ROUND_UP_ULL(min_pll,
+							     req->rate),
+					    1, maxdiv);
+			div_p2 = roundup_pow_of_two(div_start);
+			if (div_p2 <= maxdiv)
+				divs[ndivs++] = div_p2;
+			if (div_start != div_p2)
+				divs[ndivs++] = div_start;
+			if (div_start + 1 <= maxdiv &&
+			    div_start + 1 != div_p2)
+				divs[ndivs++] = div_start + 1;
+
+			for (j = 0; j < ndivs; j++) {
+				struct clk_rate_request preq;
+				unsigned long div = divs[j];
+
+				if (div > ULONG_MAX / req->rate)
+					continue;
+				if (req->min_rate &&
+				    div > ULONG_MAX / req->min_rate)
+					continue;
+
+				clk_hw_forward_rate_request(mux, req, parent,
+							    &preq,
+							    req->rate * div);
+				preq.min_rate = req->min_rate ?
+						req->min_rate * div : 0;
+				preq.max_rate = (req->max_rate &&
+						 div <= ULONG_MAX /
+							req->max_rate) ?
+						req->max_rate * div :
+						ULONG_MAX;
+
+				if (__clk_determine_rate(parent, &preq) ||
+				    !preq.rate)
+					continue;
+
+				now = DIV_ROUND_UP_ULL(preq.rate, div);
+				if (now < req->min_rate ||
+				    (req->max_rate && now > req->max_rate))
+					continue;
+
+				if (!found ||
+				    abs_diff(now, req->rate) <
+				    abs_diff(best_rate, req->rate)) {
+					best_rate = now;
+					best_prate = preq.rate;
+					best_is_hifi = true;
+					found = true;
+				}
+
+				if (now == req->rate)
+					break;
+			}
+		}
+	}
+
+	if (!found)
+		return -EINVAL;
+
+	if (best_is_hifi && best_rate == clk_hw_get_rate(hw) &&
+	    clk_hw_get_parent(mux) &&
+	    aud_mclk_parent_is_hifi(clk_hw_get_parent(mux)))
+		aud_mclk_set_hifi_claim(mux, true);
+
+	req->best_parent_hw = mux;
+	req->best_parent_rate = best_prate;
+	req->rate = best_rate;
+
+	return 0;
+}
+
+static unsigned long aud_mclk_div_recalc_rate(struct clk_hw *hw,
+					      unsigned long prate)
+{
+	return clk_regmap_divider_ops.recalc_rate(hw, prate);
+}
+
+static int aud_mclk_div_set_rate(struct clk_hw *hw, unsigned long rate,
+				 unsigned long parent_rate)
+{
+	struct clk_hw *mux = clk_hw_get_parent(hw);
+	struct clk_hw *parent = mux ? clk_hw_get_parent(mux) : NULL;
+	int ret;
+
+	ret = clk_regmap_divider_ops.set_rate(hw, rate, parent_rate);
+	if (!ret && mux)
+		aud_mclk_set_hifi_claim(mux, parent &&
+					aud_mclk_parent_is_hifi(parent));
+	return ret;
+}
+
+static const struct clk_ops aud_mclk_div_ops = {
+	.init		= clk_regmap_init,
+	.recalc_rate	= aud_mclk_div_recalc_rate,
+	.determine_rate	= aud_mclk_div_determine_rate,
+	.set_rate	= aud_mclk_div_set_rate,
+};
+
+static int aud_mclk_mux_determine_rate(struct clk_hw *hw,
+				       struct clk_rate_request *req)
+{
+	unsigned long rate, best_rate = 0;
+	struct clk_hw *parent, *best = NULL;
+	unsigned int i;
+
+	for (i = 0; i < clk_hw_get_num_parents(hw); i++) {
+		bool hifi, can_retune;
+
+		parent = clk_hw_get_parent_by_index(hw, i);
+		if (!parent || aud_mclk_parent_is_gp0(parent))
+			continue;
+
+		hifi = aud_mclk_parent_is_hifi(parent);
+		can_retune = hifi && !aud_mclk_hifi_busy(hw, parent);
+
+		if (can_retune) {
+			struct clk_rate_request preq;
+
+			clk_hw_forward_rate_request(hw, req, parent, &preq,
+						    req->rate);
+			if (__clk_determine_rate(parent, &preq))
+				continue;
+			rate = preq.rate;
+		} else {
+			rate = clk_hw_get_rate(parent);
+		}
+
+		if (!rate || rate < req->min_rate ||
+		    (req->max_rate && rate > req->max_rate))
+			continue;
+
+		if (!best ||
+		    abs_diff(rate, req->rate) < abs_diff(best_rate, req->rate)) {
+			best = parent;
+			best_rate = rate;
+		}
+	}
+
+	if (!best)
+		return -EINVAL;
+
+	req->best_parent_hw = best;
+	req->best_parent_rate = best_rate;
+	req->rate = best_rate;
+
+	return 0;
+}
+
+static u8 aud_mclk_mux_get_parent(struct clk_hw *hw)
+{
+	return clk_regmap_mux_ops.get_parent(hw);
+}
+
+static int aud_mclk_mux_set_parent(struct clk_hw *hw, u8 index)
+{
+	struct clk_hw *parent = clk_hw_get_parent_by_index(hw, index);
+	int ret;
+
+	ret = clk_regmap_mux_ops.set_parent(hw, index);
+	if (!ret)
+		aud_mclk_set_hifi_claim(hw, parent &&
+					aud_mclk_parent_is_hifi(parent));
+	return ret;
+}
+
+static void aud_mclk_mux_unprepare(struct clk_hw *hw)
+{
+	aud_mclk_set_hifi_claim(hw, false);
+}
+
+static const struct clk_ops aud_mclk_mux_ops = {
+	.init		= clk_regmap_init,
+	.get_parent	= aud_mclk_mux_get_parent,
+	.set_parent	= aud_mclk_mux_set_parent,
+	.determine_rate	= aud_mclk_mux_determine_rate,
+	.unprepare	= aud_mclk_mux_unprepare,
+};
+
+#define AUD_MST_MCLK_MUX(_name, _reg) {					\
+	.data = &(struct clk_regmap_mux_data){				\
+		.offset = (_reg),					\
+		.mask = 0x7,						\
+		.shift = 24,						\
+		.flags = CLK_MUX_ROUND_CLOSEST,				\
+	},								\
+	.hw.init = &(struct clk_init_data){				\
+		.name = "aud_" #_name "_sel",				\
+		.ops = &aud_mclk_mux_ops,				\
+		.parent_data = mst_mux_parent_data,			\
+		.num_parents = ARRAY_SIZE(mst_mux_parent_data),		\
+		.flags = CLK_DUTY_CYCLE_PARENT | CLK_SET_RATE_PARENT,	\
+	},								\
+}
+
+#define AUD_MST_MCLK_DIV(_name, _reg) {					\
+	.data = &(struct clk_regmap_div_data){				\
+		.offset = (_reg),					\
+		.shift = 0,						\
+		.width = 16,						\
+		.flags = CLK_DIVIDER_ROUND_CLOSEST,			\
+	},								\
+	.hw.init = &(struct clk_init_data){				\
+		.name = "aud_" #_name "_div",				\
+		.ops = &aud_mclk_div_ops,				\
+		.parent_names = (const char *[]){ "aud_" #_name "_sel" }, \
+		.num_parents = 1,					\
+		.flags = CLK_DUTY_CYCLE_PARENT | CLK_SET_RATE_PARENT,	\
+	},								\
+}
 
 #define AUD_MST_SYS_MUX(_name, _reg)					\
 	AUD_MST_MUX(_name, _reg, 0)
@@ -1327,6 +1697,7 @@ static int axg_audio_clkc_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	const struct audioclk_data *data;
+	struct aud_mclk_hifi_state *state;
 	struct auxiliary_device *auxdev;
 	struct regmap *map;
 	void __iomem *regs;
@@ -1337,6 +1708,11 @@ static int axg_audio_clkc_probe(struct platform_device *pdev)
 	data = of_device_get_match_data(dev);
 	if (!data)
 		return -EINVAL;
+
+	state = devm_kzalloc(dev, sizeof(*state), GFP_KERNEL);
+	if (!state)
+		return -ENOMEM;
+	platform_set_drvdata(pdev, state);
 
 	regs = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(regs))
@@ -1363,6 +1739,7 @@ static int axg_audio_clkc_probe(struct platform_device *pdev)
 	/* Take care to skip the registered input clocks */
 	for (i = AUD_CLKID_DDR_ARB; i < data->hw_clks.num; i++) {
 		const char *name;
+		bool is_mclk_mux;
 
 		hw = data->hw_clks.hws[i];
 		/* array might be sparse */
@@ -1370,11 +1747,19 @@ static int axg_audio_clkc_probe(struct platform_device *pdev)
 			continue;
 
 		name = hw->init->name;
+		is_mclk_mux = hw->init->ops == &aud_mclk_mux_ops;
 
 		ret = devm_clk_hw_register(dev, hw);
 		if (ret) {
 			dev_err(dev, "failed to register clock %s\n", name);
 			return ret;
+		}
+
+		if (is_mclk_mux) {
+			if (state->num_muxes < AUD_MCLK_MUX_MAX)
+				state->muxes[state->num_muxes++] = hw;
+			else
+				dev_warn(dev, "too many master clock muxes\n");
 		}
 	}
 
