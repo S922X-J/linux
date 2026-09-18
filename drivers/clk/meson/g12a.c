@@ -2934,8 +2934,6 @@ static const struct clk_hw *g12a_vdec_parents[] = {
 	&g12a_fclk_div4.hw,
 	&g12a_fclk_div5.hw,
 	&g12a_fclk_div7.hw,
-	&g12a_hifi_pll.hw,
-	&g12a_gp0_pll.hw,
 };
 
 static struct clk_regmap g12a_vdec_1_sel = {
@@ -2950,7 +2948,6 @@ static struct clk_regmap g12a_vdec_1_sel = {
 		.ops = &clk_regmap_mux_ops,
 		.parent_hws = g12a_vdec_parents,
 		.num_parents = ARRAY_SIZE(g12a_vdec_parents),
-		.flags = CLK_SET_RATE_PARENT,
 	},
 };
 
@@ -3000,7 +2997,6 @@ static struct clk_regmap g12a_vdec_hevcf_sel = {
 		.ops = &clk_regmap_mux_ops,
 		.parent_hws = g12a_vdec_parents,
 		.num_parents = ARRAY_SIZE(g12a_vdec_parents),
-		.flags = CLK_SET_RATE_PARENT,
 	},
 };
 
@@ -3050,7 +3046,6 @@ static struct clk_regmap g12a_vdec_hevc_sel = {
 		.ops = &clk_regmap_mux_ops,
 		.parent_hws = g12a_vdec_parents,
 		.num_parents = ARRAY_SIZE(g12a_vdec_parents),
-		.flags = CLK_SET_RATE_PARENT,
 	},
 };
 
