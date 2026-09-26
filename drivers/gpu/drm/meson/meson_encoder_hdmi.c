@@ -252,6 +252,7 @@ static void meson_encoder_hdmi_atomic_enable(struct drm_bridge *bridge,
 	unsigned int ycrcb_map = VPU_HDMI_OUTPUT_CBYCR;
 	struct meson_drm *priv = encoder_hdmi->priv;
 	struct drm_connector_state *conn_state;
+	const struct drm_bridge_state *bridge_state;
 	const struct drm_display_mode *mode;
 	struct drm_crtc_state *crtc_state;
 	struct drm_connector *connector;
@@ -264,6 +265,10 @@ static void meson_encoder_hdmi_atomic_enable(struct drm_bridge *bridge,
 	if (WARN_ON(!connector))
 		return;
 
+	bridge_state = drm_atomic_get_new_bridge_state(state, bridge);
+	if (WARN_ON(!bridge_state))
+		return;
+
 	conn_state = drm_atomic_get_new_connector_state(state, connector);
 	if (WARN_ON(!conn_state))
 		return;
@@ -271,6 +276,8 @@ static void meson_encoder_hdmi_atomic_enable(struct drm_bridge *bridge,
 	crtc_state = drm_atomic_get_new_crtc_state(state, conn_state->crtc);
 	if (WARN_ON(!crtc_state))
 		return;
+
+	encoder_hdmi->output_bus_fmt = bridge_state->output_bus_cfg.format;
 
 	mode = &crtc_state->adjusted_mode;
 
@@ -463,9 +470,7 @@ static int meson_encoder_hdmi_atomic_check(struct drm_bridge *bridge,
 		drm_atomic_get_old_connector_state(conn_state->state, conn_state->connector);
 	struct meson_drm *priv = encoder_hdmi->priv;
 
-	encoder_hdmi->output_bus_fmt = bridge_state->output_bus_cfg.format;
-
-	dev_dbg(priv->dev, "output_bus_fmt %lx\n", encoder_hdmi->output_bus_fmt);
+	dev_dbg(priv->dev, "output_bus_fmt %x\n", bridge_state->output_bus_cfg.format);
 
 	if (!drm_connector_atomic_hdr_metadata_equal(old_conn_state, conn_state) ||
 	    old_conn_state->colorspace != conn_state->colorspace)
