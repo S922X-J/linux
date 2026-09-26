@@ -5,6 +5,7 @@
 
 #include <linux/module.h>
 #include <linux/of_platform.h>
+#include <sound/control.h>
 #include <sound/soc.h>
 
 #include "meson-card.h"
@@ -253,6 +254,325 @@ static void meson_card_clean_references(struct meson_card *priv)
 	kfree(priv->link_data);
 }
 
+struct meson_card_alias_group {
+	struct snd_card *card;
+	struct snd_kcontrol **targets;
+	unsigned int num_targets;
+	struct snd_kcontrol **aliases;
+	unsigned int num_aliases;
+};
+
+struct meson_card_be_ctl {
+	struct snd_kcontrol *kctl;
+	bool playback;
+	bool capture;
+	bool grouped;
+};
+
+static int meson_card_alias_info(struct snd_kcontrol *kcontrol,
+				 struct snd_ctl_elem_info *uinfo)
+{
+	struct meson_card_alias_group *grp = snd_kcontrol_chip(kcontrol);
+	struct snd_kcontrol *target = grp->targets[0];
+	struct snd_ctl_elem_id id = uinfo->id;
+	int ret;
+
+	snd_ctl_build_ioff(&uinfo->id, target, snd_ctl_get_ioff(kcontrol, &id));
+	ret = target->info(target, uinfo);
+	uinfo->id = id;
+
+	return ret;
+}
+
+static int meson_card_alias_get(struct snd_kcontrol *kcontrol,
+				struct snd_ctl_elem_value *ucontrol)
+{
+	struct meson_card_alias_group *grp = snd_kcontrol_chip(kcontrol);
+	struct snd_kcontrol *target = grp->targets[0];
+	struct snd_ctl_elem_id id = ucontrol->id;
+	int ret;
+
+	snd_ctl_build_ioff(&ucontrol->id, target,
+			   snd_ctl_get_ioff(kcontrol, &id));
+	ret = target->get(target, ucontrol);
+	ucontrol->id = id;
+
+	return ret;
+}
+
+static int meson_card_alias_put(struct snd_kcontrol *kcontrol,
+				struct snd_ctl_elem_value *ucontrol)
+{
+	struct meson_card_alias_group *grp = snd_kcontrol_chip(kcontrol);
+	struct snd_ctl_elem_id id = ucontrol->id;
+	unsigned int ioff = snd_ctl_get_ioff(kcontrol, &id);
+	unsigned int i;
+	int ret, changed = 0;
+
+	for (i = 0; i < grp->num_targets; i++) {
+		struct snd_kcontrol *target = grp->targets[i];
+
+		if (!target->put)
+			continue;
+
+		snd_ctl_build_ioff(&ucontrol->id, target, ioff);
+		ret = target->put(target, ucontrol);
+		ucontrol->id = id;
+		if (ret < 0)
+			return ret;
+		if (ret > 0) {
+			changed = 1;
+			snd_ctl_notify_one(grp->card,
+					   SNDRV_CTL_EVENT_MASK_VALUE,
+					   target, ioff);
+		}
+	}
+
+	if (changed) {
+		for (i = 0; i < grp->num_aliases; i++) {
+			struct snd_kcontrol *alias = grp->aliases[i];
+
+			if (alias == kcontrol)
+				continue;
+
+			snd_ctl_notify_one(grp->card,
+					   SNDRV_CTL_EVENT_MASK_VALUE,
+					   alias, ioff);
+		}
+	}
+
+	return changed;
+}
+
+static int meson_card_alias_tlv(struct snd_kcontrol *kcontrol, int op_flag,
+				unsigned int size, unsigned int __user *tlv)
+{
+	struct meson_card_alias_group *grp = snd_kcontrol_chip(kcontrol);
+	struct snd_kcontrol *target = grp->targets[0];
+
+	return target->tlv.c(target, op_flag, size, tlv);
+}
+
+static bool meson_card_be_ctl_same_group(const struct meson_card_be_ctl *a,
+					 const struct meson_card_be_ctl *b)
+{
+	return a->playback == b->playback &&
+	       a->capture == b->capture &&
+	       a->kctl->id.subdevice == b->kctl->id.subdevice &&
+	       a->kctl->id.index == b->kctl->id.index &&
+	       !strcmp(a->kctl->id.name, b->kctl->id.name);
+}
+
+static bool meson_card_fe_matches_dir(struct snd_soc_pcm_runtime *fe,
+				      bool playback, bool capture)
+{
+	if (!fe->dai_link->dynamic || !fe->pcm)
+		return false;
+
+	if (playback &&
+	    fe->pcm->streams[SNDRV_PCM_STREAM_PLAYBACK].substream_count)
+		return true;
+
+	if (capture &&
+	    fe->pcm->streams[SNDRV_PCM_STREAM_CAPTURE].substream_count)
+		return true;
+
+	return false;
+}
+
+static int meson_card_add_alias_group(struct snd_soc_card *card,
+				      struct meson_card_be_ctl *ctls,
+				      unsigned int total,
+				      unsigned int first)
+{
+	struct snd_card *snd_card = card->snd_card;
+	struct meson_card_alias_group *grp;
+	struct snd_soc_pcm_runtime *fe;
+	struct snd_kcontrol *primary;
+	unsigned int i, num_targets = 0, max_aliases = 0;
+	unsigned int best_count = 0, best_idx = 0;
+	bool playback = ctls[first].playback;
+	bool capture = ctls[first].capture;
+	bool has_put = false;
+	int ret;
+
+	for (i = first; i < total; i++) {
+		if (!ctls[i].grouped &&
+		    meson_card_be_ctl_same_group(&ctls[first], &ctls[i]))
+			num_targets++;
+	}
+
+	for_each_card_rtds(card, fe) {
+		if (meson_card_fe_matches_dir(fe, playback, capture))
+			max_aliases++;
+	}
+
+	if (!num_targets || !max_aliases)
+		return 0;
+
+	grp = devm_kzalloc(card->dev, sizeof(*grp), GFP_KERNEL);
+	if (!grp)
+		return -ENOMEM;
+
+	grp->card = snd_card;
+	grp->targets = devm_kcalloc(card->dev, num_targets,
+				    sizeof(*grp->targets), GFP_KERNEL);
+	grp->aliases = devm_kcalloc(card->dev, max_aliases,
+				    sizeof(*grp->aliases), GFP_KERNEL);
+	if (!grp->targets || !grp->aliases)
+		return -ENOMEM;
+
+	for (i = first; i < total; i++) {
+		struct snd_kcontrol *kctl = ctls[i].kctl;
+		struct snd_ctl_elem_info uinfo = { .id = kctl->id };
+
+		if (ctls[i].grouped ||
+		    !meson_card_be_ctl_same_group(&ctls[first], &ctls[i]))
+			continue;
+
+		ctls[i].grouped = true;
+		if (kctl->put)
+			has_put = true;
+
+		if (kctl->info && !kctl->info(kctl, &uinfo) &&
+		    uinfo.count > best_count) {
+			best_count = uinfo.count;
+			best_idx = grp->num_targets;
+		}
+
+		grp->targets[grp->num_targets++] = kctl;
+	}
+
+	if (best_idx)
+		swap(grp->targets[0], grp->targets[best_idx]);
+
+	primary = grp->targets[0];
+
+	for_each_card_rtds(card, fe) {
+		struct snd_kcontrol_new knew;
+		struct snd_ctl_elem_id id;
+		struct snd_kcontrol *kctl;
+		bool exists;
+
+		if (!meson_card_fe_matches_dir(fe, playback, capture))
+			continue;
+
+		id = primary->id;
+		id.numid = 0;
+		id.device = fe->pcm->device;
+		scoped_guard(rwsem_read, &snd_card->controls_rwsem)
+			exists = !!snd_ctl_find_id(snd_card, &id);
+		if (exists)
+			continue;
+
+		knew = (struct snd_kcontrol_new){
+			.iface		= primary->id.iface,
+			.name		= primary->id.name,
+			.device		= fe->pcm->device,
+			.subdevice	= primary->id.subdevice,
+			.index		= primary->id.index,
+			.count		= primary->count,
+			.access		= primary->vd[0].access,
+			.info		= meson_card_alias_info,
+		};
+
+		if (primary->get)
+			knew.get = meson_card_alias_get;
+
+		if (has_put)
+			knew.put = meson_card_alias_put;
+
+		if (knew.access & SNDRV_CTL_ELEM_ACCESS_TLV_CALLBACK) {
+			if (primary->tlv.c)
+				knew.tlv.c = meson_card_alias_tlv;
+		} else {
+			knew.tlv.p = primary->tlv.p;
+		}
+
+		kctl = snd_ctl_new1(&knew, grp);
+		if (!kctl)
+			return -ENOMEM;
+
+		ret = snd_ctl_add(snd_card, kctl);
+		if (ret)
+			return ret;
+
+		grp->aliases[grp->num_aliases++] = kctl;
+	}
+
+	return 0;
+}
+
+static int meson_card_late_probe(struct snd_soc_card *card)
+{
+	struct snd_card *snd_card = card->snd_card;
+	struct meson_card_be_ctl *ctls;
+	struct snd_soc_pcm_runtime *rtd;
+	struct snd_kcontrol *kctl;
+	unsigned int count, i, n = 0;
+	int ret = 0;
+
+	scoped_guard(rwsem_read, &snd_card->controls_rwsem)
+		count = snd_card->controls_count;
+
+	if (!count)
+		return 0;
+
+	ctls = kcalloc(count, sizeof(*ctls), GFP_KERNEL);
+	if (!ctls)
+		return -ENOMEM;
+
+	scoped_guard(rwsem_read, &snd_card->controls_rwsem) {
+		list_for_each_entry(kctl, &snd_card->controls, list) {
+			if (kctl->id.iface != SNDRV_CTL_ELEM_IFACE_PCM)
+				continue;
+
+			for_each_card_rtds(card, rtd) {
+				struct snd_pcm_str *streams;
+				bool be_pb, be_cap, pb, cap;
+
+				if (!rtd->pcm || !rtd->pcm->internal ||
+				    rtd->pcm->device != kctl->id.device)
+					continue;
+
+				if (n >= count)
+					break;
+
+				streams = rtd->pcm->streams;
+				be_pb = streams[SNDRV_PCM_STREAM_PLAYBACK].substream_count > 0;
+				be_cap = streams[SNDRV_PCM_STREAM_CAPTURE].substream_count > 0;
+				pb = be_pb;
+				cap = be_cap;
+
+				if (be_pb && be_cap) {
+					if (strstr(kctl->id.name, "Capture"))
+						pb = false;
+					else if (strstr(kctl->id.name, "Playback"))
+						cap = false;
+				}
+
+				ctls[n].kctl = kctl;
+				ctls[n].playback = pb;
+				ctls[n].capture = cap;
+				n++;
+				break;
+			}
+		}
+	}
+
+	for (i = 0; i < n; i++) {
+		if (ctls[i].grouped)
+			continue;
+
+		ret = meson_card_add_alias_group(card, ctls, n, i);
+		if (ret)
+			break;
+	}
+
+	kfree(ctls);
+	return ret;
+}
+
 int meson_card_probe(struct platform_device *pdev)
 {
 	const struct meson_card_match_data *data;
@@ -276,6 +596,7 @@ int meson_card_probe(struct platform_device *pdev)
 	priv->card.owner = THIS_MODULE;
 	priv->card.dev = dev;
 	priv->card.driver_name = dev->driver->name;
+	priv->card.late_probe = meson_card_late_probe;
 	priv->match_data = data;
 
 	ret = snd_soc_of_parse_card_name(&priv->card, "model");
