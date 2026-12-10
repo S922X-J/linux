@@ -989,6 +989,8 @@ static void codec_hevc_reset_stream_state(struct amvdec_session *sess)
 	hevc->consecutive_ref_errors = 0;
 	hevc->needs_resync            = false;
 	hevc->stream_synced           = false;
+	amvdec_write_dos(sess->core, HEVC_AUX_DATA_SIZE,
+			 (((SIZE_AUX) >> 4) << 16) | 0);
 }
 
 static void
@@ -1880,6 +1882,18 @@ static irqreturn_t codec_hevc_threaded_isr(struct amvdec_session *sess)
 		goto unlock;
 	}
 
+	if (dec_status == HEVC_SEI_DAT) {
+		/*
+		 * Acknowledge firmware SEI / auxiliary metadata interrupts
+		 * (including Dolby Vision UNSPEC62 RPU payloads) and reset the
+		 * AUX buffer counter so the session does not abort or overflow.
+		 */
+		amvdec_write_dos(core, HEVC_AUX_DATA_SIZE,
+				 (((SIZE_AUX) >> 4) << 16) | 0);
+		amvdec_write_dos(core, HEVC_DEC_STATUS_REG, HEVC_SEI_DAT_DONE);
+		goto unlock;
+	}
+
 	if (dec_status != HEVC_SLICE_SEGMENT_DONE) {
 		dev_err(core->dev_dec, "Unrecognized dec_status: %08X\n",
 			dec_status);
@@ -1889,6 +1903,8 @@ static irqreturn_t codec_hevc_threaded_isr(struct amvdec_session *sess)
 
 	sess->keyframe_found = 1;
 	codec_hevc_fetch_rpm(sess);
+	amvdec_write_dos(core, HEVC_AUX_DATA_SIZE,
+			 (((SIZE_AUX) >> 4) << 16) | 0);
 
 	/*
 	 * Deferred resync: codec_hevc_set_ref_list() set needs_resync after
