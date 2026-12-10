@@ -144,7 +144,7 @@
 		vin-supply = <&vcc_5v>;
 
 		/* Connected to USB3 Type-A Port power enable */
-		gpio = <&gpio GPIOAO_7 GPIO_ACTIVE_HIGH>;
+		gpio = <&gpio_ao GPIOAO_7 GPIO_ACTIVE_HIGH>;
 		enable-active-high;
 	};
 
