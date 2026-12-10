@@ -221,7 +221,7 @@ static int meson_pwm_calc(struct pwm_chip *chip, struct pwm_device *pwm,
 	return 0;
 }
 
-static void meson_pwm_enable(struct pwm_chip *chip, struct pwm_device *pwm)
+static int meson_pwm_enable(struct pwm_chip *chip, struct pwm_device *pwm)
 {
 	struct meson_pwm *meson = to_meson_pwm(chip);
 	struct meson_pwm_channel *channel = &meson->channels[pwm->hwpwm];
@@ -233,8 +233,10 @@ static void meson_pwm_enable(struct pwm_chip *chip, struct pwm_device *pwm)
 	channel_data = &meson_pwm_per_channel_data[pwm->hwpwm];
 
 	err = clk_set_rate(channel->clk, channel->rate);
-	if (err)
+	if (err) {
 		dev_err(pwmchip_parent(chip), "setting clock rate failed\n");
+		return err;
+	}
 
 	spin_lock_irqsave(&meson->lock, flags);
 
@@ -260,6 +262,8 @@ static void meson_pwm_enable(struct pwm_chip *chip, struct pwm_device *pwm)
 	writel(value, meson->base + REG_MISC_AB);
 
 	spin_unlock_irqrestore(&meson->lock, flags);
+
+	return 0;
 }
 
 static void meson_pwm_disable(struct pwm_chip *chip, struct pwm_device *pwm)
@@ -316,7 +320,7 @@ static int meson_pwm_apply(struct pwm_chip *chip, struct pwm_device *pwm,
 			channel->lo = 0;
 			channel->constant = true;
 
-			meson_pwm_enable(chip, pwm);
+			return meson_pwm_enable(chip, pwm);
 		} else {
 			meson_pwm_disable(chip, pwm);
 		}
@@ -325,7 +329,7 @@ static int meson_pwm_apply(struct pwm_chip *chip, struct pwm_device *pwm,
 		if (err < 0)
 			return err;
 
-		meson_pwm_enable(chip, pwm);
+		return meson_pwm_enable(chip, pwm);
 	}
 
 	return 0;
