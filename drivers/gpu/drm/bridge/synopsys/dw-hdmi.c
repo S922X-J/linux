@@ -172,6 +172,7 @@ struct dw_hdmi {
 	bool bridge_is_on;		/* indicates the bridge is on */
 	bool rxsense;			/* rxsense state */
 	bool custom_vsi_active;		/* vendor VSIF override active */
+	bool custom_hdr_drm_active;	/* bridge-driven HDR DRM InfoFrame active */
 	u8 custom_vsi[31];
 	size_t custom_vsi_len;
 	u8 phy_mask;			/* desired phy int mask settings */
@@ -1025,16 +1026,16 @@ static void hdmi_video_sample(struct dw_hdmi *hdmi)
 
 	switch (hdmi->hdmi_data.enc_in_bus_format) {
 	case MEDIA_BUS_FMT_RGB888_1X24:
-		color_format = 0x01;
+		color_format = hdmi->plat_data->yuv_input_bus_wired ? 0x09 : 0x01;
 		break;
 	case MEDIA_BUS_FMT_RGB101010_1X30:
-		color_format = 0x03;
+		color_format = hdmi->plat_data->yuv_input_bus_wired ? 0x0B : 0x03;
 		break;
 	case MEDIA_BUS_FMT_RGB121212_1X36:
-		color_format = 0x05;
+		color_format = hdmi->plat_data->yuv_input_bus_wired ? 0x0D : 0x05;
 		break;
 	case MEDIA_BUS_FMT_RGB161616_1X48:
-		color_format = 0x07;
+		color_format = hdmi->plat_data->yuv_input_bus_wired ? 0x0F : 0x07;
 		break;
 
 	case MEDIA_BUS_FMT_YUV8_1X24:
@@ -1073,10 +1074,21 @@ static void hdmi_video_sample(struct dw_hdmi *hdmi)
 		HDMI_TX_INVID0_VIDEO_MAPPING_MASK);
 	hdmi_writeb(hdmi, val, HDMI_TX_INVID0);
 
-	/* Enable TX stuffing: When DE is inactive, fix the output data to 0 */
-	val = HDMI_TX_INSTUFFING_BDBDATA_STUFFING_ENABLE |
-		HDMI_TX_INSTUFFING_RCRDATA_STUFFING_ENABLE |
-		HDMI_TX_INSTUFFING_GYDATA_STUFFING_ENABLE;
+	/*
+	 * On platforms wired to the YUV input bus, 8-bit RGB carries a raw
+	 * Dolby Vision TV-LED tunnel where TX stuffing must remain disabled.
+	 */
+	if (hdmi->plat_data->yuv_input_bus_wired &&
+	    hdmi->hdmi_data.enc_in_bus_format == MEDIA_BUS_FMT_RGB888_1X24) {
+		val = HDMI_TX_INSTUFFING_BDBDATA_STUFFING_DISABLE |
+		      HDMI_TX_INSTUFFING_RCRDATA_STUFFING_DISABLE |
+		      HDMI_TX_INSTUFFING_GYDATA_STUFFING_DISABLE;
+	} else {
+		/* Enable TX stuffing: When DE is inactive, fix output data to 0 */
+		val = HDMI_TX_INSTUFFING_BDBDATA_STUFFING_ENABLE |
+		      HDMI_TX_INSTUFFING_RCRDATA_STUFFING_ENABLE |
+		      HDMI_TX_INSTUFFING_GYDATA_STUFFING_ENABLE;
+	}
 	hdmi_writeb(hdmi, val, HDMI_TX_INSTUFFING);
 	hdmi_writeb(hdmi, 0x0, HDMI_TX_GYDATA0);
 	hdmi_writeb(hdmi, 0x0, HDMI_TX_GYDATA1);
@@ -1239,6 +1251,8 @@ static void hdmi_video_packetize(struct dw_hdmi *hdmi,
 {
 	unsigned int htotal = mode->htotal;
 	bool default_phase = true;
+	bool rgb8_yuv_bus = hdmi->plat_data->yuv_input_bus_wired &&
+		hdmi->hdmi_data.enc_out_bus_format == MEDIA_BUS_FMT_RGB888_1X24;
 	unsigned int color_depth = 0;
 	unsigned int remap_size = HDMI_VP_REMAP_YCC422_16bit;
 	unsigned int output_select = HDMI_VP_CONF_OUTPUT_SELECTOR_PP;
@@ -1255,9 +1269,24 @@ static void hdmi_video_packetize(struct dw_hdmi *hdmi,
 		switch (hdmi_bus_fmt_color_depth(
 					hdmi->hdmi_data.enc_out_bus_format)) {
 		case 8:
-			color_depth = 4;
-			output_select = HDMI_VP_CONF_OUTPUT_SELECTOR_BYPASS;
-			clear_gcp_auto = 1;
+			if (rgb8_yuv_bus) {
+				/*
+				 * 8-bit RGB on a YUV-wired bus (Dolby Vision
+				 * TV-LED tunnel): match Synopsys bypass
+				 * selector 0x2 (VP_CONF=0x46), CD=0
+				 * (VP_PR_CD=0x00), VP_STUFF=0x00, and keep
+				 * GCP_AUTO enabled so the sink receives CD=0
+				 * after deep-color modes.
+				 */
+				color_depth = 0;
+				default_phase = false;
+				output_select = HDMI_VP_CONF_OUTPUT_SELECTOR_BYPASS;
+				clear_gcp_auto = 0;
+			} else {
+				color_depth = 4;
+				output_select = HDMI_VP_CONF_OUTPUT_SELECTOR_BYPASS;
+				clear_gcp_auto = 1;
+			}
 			break;
 		case 10:
 			color_depth = 5;
@@ -1317,7 +1346,9 @@ static void hdmi_video_packetize(struct dw_hdmi *hdmi,
 		val |= HDMI_FC_DATAUTO3_GCP_AUTO;
 	hdmi_writeb(hdmi, val, HDMI_FC_DATAUTO3);
 
-	hdmi_modb(hdmi, HDMI_VP_STUFF_PR_STUFFING_STUFFING_MODE,
+	hdmi_modb(hdmi, rgb8_yuv_bus ?
+			HDMI_VP_STUFF_PR_STUFFING_DIRECT_MODE :
+			HDMI_VP_STUFF_PR_STUFFING_STUFFING_MODE,
 		  HDMI_VP_STUFF_PR_STUFFING_MASK, HDMI_VP_STUFF);
 
 	/* Data from pixel repeater block */
@@ -1358,13 +1389,17 @@ static void hdmi_video_packetize(struct dw_hdmi *hdmi,
 		  HDMI_VP_CONF_BYPASS_EN_MASK | HDMI_VP_CONF_PP_EN_ENMASK |
 		  HDMI_VP_CONF_YCC422_EN_MASK, HDMI_VP_CONF);
 
-	hdmi_modb(hdmi, HDMI_VP_STUFF_PP_STUFFING_STUFFING_MODE |
-			HDMI_VP_STUFF_YCC422_STUFFING_STUFFING_MODE,
-		  HDMI_VP_STUFF_PP_STUFFING_MASK |
-		  HDMI_VP_STUFF_YCC422_STUFFING_MASK, HDMI_VP_STUFF);
+	if (rgb8_yuv_bus) {
+		hdmi_writeb(hdmi, 0, HDMI_VP_STUFF);
+	} else {
+		hdmi_modb(hdmi, HDMI_VP_STUFF_PP_STUFFING_STUFFING_MODE |
+				HDMI_VP_STUFF_YCC422_STUFFING_STUFFING_MODE,
+			  HDMI_VP_STUFF_PP_STUFFING_MASK |
+			  HDMI_VP_STUFF_YCC422_STUFFING_MASK, HDMI_VP_STUFF);
+	}
 
-	hdmi_modb(hdmi, output_select, HDMI_VP_CONF_OUTPUT_SELECTOR_MASK,
-		  HDMI_VP_CONF);
+	hdmi_modb(hdmi, rgb8_yuv_bus ? 0x2 : output_select,
+		  HDMI_VP_CONF_OUTPUT_SELECTOR_MASK, HDMI_VP_CONF);
 }
 
 /* -----------------------------------------------------------------------------
@@ -1786,23 +1821,56 @@ static const struct dw_hdmi_phy_ops dw_hdmi_synopsys_phy_ops = {
  * HDMI TX Setup
  */
 
-static void hdmi_tx_hdcp_config(struct dw_hdmi *hdmi)
+static void hdmi_tx_hdcp_config(struct dw_hdmi *hdmi,
+				const struct drm_display_mode *mode)
 {
-	u8 de;
+	u8 pol;
 
-	if (hdmi->hdmi_data.video_mode.mdataenablepolarity)
-		de = HDMI_A_VIDPOLCFG_DATAENPOL_ACTIVE_HIGH;
-	else
-		de = HDMI_A_VIDPOLCFG_DATAENPOL_ACTIVE_LOW;
+	pol = hdmi->hdmi_data.video_mode.mdataenablepolarity ?
+		HDMI_A_VIDPOLCFG_DATAENPOL_ACTIVE_HIGH :
+		HDMI_A_VIDPOLCFG_DATAENPOL_ACTIVE_LOW;
+	pol |= mode->flags & DRM_MODE_FLAG_PVSYNC ?
+		HDMI_A_VIDPOLCFG_VSYNCPOL_ACTIVE_HIGH :
+		HDMI_A_VIDPOLCFG_VSYNCPOL_ACTIVE_LOW;
+	pol |= mode->flags & DRM_MODE_FLAG_PHSYNC ?
+		HDMI_A_VIDPOLCFG_HSYNCPOL_ACTIVE_HIGH :
+		HDMI_A_VIDPOLCFG_HSYNCPOL_ACTIVE_LOW;
 
 	/* disable rx detect */
 	hdmi_modb(hdmi, HDMI_A_HDCPCFG0_RXDETECT_DISABLE,
 		  HDMI_A_HDCPCFG0_RXDETECT_MASK, HDMI_A_HDCPCFG0);
 
-	hdmi_modb(hdmi, de, HDMI_A_VIDPOLCFG_DATAENPOL_MASK, HDMI_A_VIDPOLCFG);
+	hdmi_modb(hdmi, pol,
+		  HDMI_A_VIDPOLCFG_DATAENPOL_MASK |
+		  HDMI_A_VIDPOLCFG_VSYNCPOL_MASK |
+		  HDMI_A_VIDPOLCFG_HSYNCPOL_MASK, HDMI_A_VIDPOLCFG);
 
 	hdmi_modb(hdmi, HDMI_A_HDCPCFG1_ENCRYPTIONDISABLE_DISABLE,
 		  HDMI_A_HDCPCFG1_ENCRYPTIONDISABLE_MASK, HDMI_A_HDCPCFG1);
+}
+
+static bool dw_hdmi_is_dolby_vsi(const u8 *buffer, size_t len)
+{
+	if (len < 10)
+		return false;
+
+	/* Dolby IEEE OUI 0x00d046 (LSB first: 0x46, 0xd0, 0x00) */
+	if (buffer[4] == 0x46 && buffer[5] == 0xd0 && buffer[6] == 0x00)
+		return true;
+
+	/* HDMI 1.4b IEEE OUI 0x000c03 carrying 24-byte Dolby Vision payload */
+	if (buffer[4] == 0x03 && buffer[5] == 0x0c && buffer[6] == 0x00 &&
+	    buffer[2] == 0x18)
+		return true;
+
+	return false;
+}
+
+static bool dw_hdmi_is_dolby_ll_vsi(const u8 *buffer, size_t len)
+{
+	return len >= 10 &&
+	       buffer[4] == 0x46 && buffer[5] == 0xd0 && buffer[6] == 0x00 &&
+	       (buffer[7] & 0x01);
 }
 
 static void hdmi_config_AVI(struct dw_hdmi *hdmi,
@@ -1869,6 +1937,42 @@ static void hdmi_config_AVI(struct dw_hdmi *hdmi,
 	if (connector->state &&
 	    connector->state->colorspace != DRM_MODE_COLORIMETRY_DEFAULT)
 		drm_hdmi_avi_infoframe_colorimetry(&frame, connector->state);
+
+	if (hdmi->custom_vsi_active &&
+	    dw_hdmi_is_dolby_vsi(hdmi->custom_vsi, hdmi->custom_vsi_len)) {
+		bool is_ll = dw_hdmi_is_dolby_ll_vsi(hdmi->custom_vsi,
+						     hdmi->custom_vsi_len);
+
+		frame.colorimetry = HDMI_COLORIMETRY_EXTENDED;
+		frame.extended_colorimetry = HDMI_EXTENDED_COLORIMETRY_BT2020;
+		if (hdmi_bus_fmt_is_rgb(hdmi->hdmi_data.enc_out_bus_format)) {
+			frame.quantization_range = is_ll ?
+				HDMI_QUANTIZATION_RANGE_LIMITED :
+				HDMI_QUANTIZATION_RANGE_FULL;
+			frame.ycc_quantization_range =
+				HDMI_YCC_QUANTIZATION_RANGE_LIMITED;
+		} else {
+			frame.ycc_quantization_range = is_ll ?
+				HDMI_YCC_QUANTIZATION_RANGE_LIMITED :
+				HDMI_YCC_QUANTIZATION_RANGE_FULL;
+		}
+	} else if ((hdmi->custom_hdr_drm_active ||
+		    (connector->state &&
+		     connector->state->hdr_output_metadata)) &&
+		   (!connector->state ||
+		    connector->state->colorspace ==
+		    DRM_MODE_COLORIMETRY_DEFAULT)) {
+		frame.colorimetry = HDMI_COLORIMETRY_EXTENDED;
+		frame.extended_colorimetry = HDMI_EXTENDED_COLORIMETRY_BT2020;
+	}
+
+	/*
+	 * When a custom VSIF occupies the single VSD slot in place of the
+	 * HDMI 1.4b VSIF, HDMI 2.0 requires carrying the CEA VIC (e.g.
+	 * 93/94/95/98 for 4K24/25/30) in the AVI InfoFrame.
+	 */
+	if (hdmi->custom_vsi_active && frame.video_code == 0)
+		frame.video_code = drm_match_cea_mode(mode);
 
 	/*
 	 * The Designware IP uses a different byte format from standard
@@ -2055,6 +2159,12 @@ static void hdmi_config_drm_infoframe(struct dw_hdmi *hdmi,
 	if (!hdmi->plat_data->use_drm_infoframe)
 		return;
 
+	if (hdmi->custom_vsi_active &&
+	    dw_hdmi_is_dolby_vsi(hdmi->custom_vsi, hdmi->custom_vsi_len)) {
+		hdmi_clear_drm_infoframe(hdmi);
+		return;
+	}
+
 	hdmi_clear_drm_infoframe(hdmi);
 
 	err = drm_hdmi_infoframe_set_hdr_metadata(&frame, conn_state);
@@ -2239,6 +2349,29 @@ static void hdmi_av_composer(struct dw_hdmi *hdmi,
 	hdmi_writeb(hdmi, vsync_len, HDMI_FC_VSYNCINWIDTH);
 }
 
+static void dw_hdmi_update_csc_path(struct dw_hdmi *hdmi)
+{
+	unsigned long flags;
+
+	if (is_csc_needed(hdmi)) {
+		spin_lock_irqsave(&hdmi->audio_lock, flags);
+		hdmi->mc_clkdis &= ~HDMI_MC_CLKDIS_CSCCLK_DISABLE;
+		hdmi_writeb(hdmi, hdmi->mc_clkdis, HDMI_MC_CLKDIS);
+		spin_unlock_irqrestore(&hdmi->audio_lock, flags);
+
+		hdmi_writeb(hdmi, HDMI_MC_FLOWCTRL_FEED_THROUGH_OFF_CSC_IN_PATH,
+			    HDMI_MC_FLOWCTRL);
+	} else {
+		spin_lock_irqsave(&hdmi->audio_lock, flags);
+		hdmi->mc_clkdis |= HDMI_MC_CLKDIS_CSCCLK_DISABLE;
+		hdmi_writeb(hdmi, hdmi->mc_clkdis, HDMI_MC_CLKDIS);
+		spin_unlock_irqrestore(&hdmi->audio_lock, flags);
+
+		hdmi_writeb(hdmi, HDMI_MC_FLOWCTRL_FEED_THROUGH_OFF_CSC_BYPASS,
+			    HDMI_MC_FLOWCTRL);
+	}
+}
+
 /* HDMI Initialization Step B.4 */
 static void dw_hdmi_enable_video_path(struct dw_hdmi *hdmi)
 {
@@ -2265,19 +2398,7 @@ static void dw_hdmi_enable_video_path(struct dw_hdmi *hdmi)
 	hdmi_writeb(hdmi, hdmi->mc_clkdis, HDMI_MC_CLKDIS);
 
 	/* Enable csc path */
-	if (is_csc_needed(hdmi)) {
-		hdmi->mc_clkdis &= ~HDMI_MC_CLKDIS_CSCCLK_DISABLE;
-		hdmi_writeb(hdmi, hdmi->mc_clkdis, HDMI_MC_CLKDIS);
-
-		hdmi_writeb(hdmi, HDMI_MC_FLOWCTRL_FEED_THROUGH_OFF_CSC_IN_PATH,
-			    HDMI_MC_FLOWCTRL);
-	} else {
-		hdmi->mc_clkdis |= HDMI_MC_CLKDIS_CSCCLK_DISABLE;
-		hdmi_writeb(hdmi, hdmi->mc_clkdis, HDMI_MC_CLKDIS);
-
-		hdmi_writeb(hdmi, HDMI_MC_FLOWCTRL_FEED_THROUGH_OFF_CSC_BYPASS,
-			    HDMI_MC_FLOWCTRL);
-	}
+	dw_hdmi_update_csc_path(hdmi);
 }
 
 /* Workaround to clear the overflow condition */
@@ -2366,6 +2487,9 @@ static int dw_hdmi_setup(struct dw_hdmi *hdmi,
 		hdmi->hdmi_data.enc_out_bus_format = MEDIA_BUS_FMT_RGB888_1X24;
 
 	hdmi->hdmi_data.rgb_limited_range = hdmi->sink_is_hdmi &&
+		!(hdmi->custom_vsi_active &&
+		  dw_hdmi_is_dolby_vsi(hdmi->custom_vsi,
+				       hdmi->custom_vsi_len)) &&
 		drm_default_rgb_quant_range(mode) ==
 		HDMI_QUANTIZATION_RANGE_LIMITED;
 
@@ -2410,7 +2534,7 @@ static int dw_hdmi_setup(struct dw_hdmi *hdmi,
 	hdmi_video_packetize(hdmi, mode);
 	hdmi_video_csc(hdmi);
 	hdmi_video_sample(hdmi);
-	hdmi_tx_hdcp_config(hdmi);
+	hdmi_tx_hdcp_config(hdmi, mode);
 
 	dw_hdmi_clear_overflow(hdmi);
 
@@ -2739,8 +2863,12 @@ static u32 *dw_hdmi_bridge_atomic_get_output_bus_fmts(struct drm_bridge *bridge,
 	u8 max_bpc = conn_state->max_requested_bpc;
 	bool is_hdmi2_sink = info->hdmi.scdc.supported ||
 			     (info->color_formats & BIT(DRM_OUTPUT_COLOR_FORMAT_YCBCR420));
+	unsigned int max_tmds_khz = is_hdmi2_sink ? 600000 : 340000;
 	u32 *output_fmts;
 	unsigned int i = 0;
+
+	if (info->max_tmds_clock && info->max_tmds_clock < max_tmds_khz)
+		max_tmds_khz = info->max_tmds_clock;
 
 	*num_output_fmts = 0;
 
@@ -2768,14 +2896,17 @@ static u32 *dw_hdmi_bridge_atomic_get_output_bus_fmts(struct drm_bridge *bridge,
 
 		/* Order bus formats from 16bit to 8bit if supported */
 		if (max_bpc >= 16 && info->bpc == 16 &&
+		    (u64)mode->clock <= max_tmds_khz &&
 		    (info->hdmi.y420_dc_modes & DRM_EDID_YCBCR420_DC_48))
 			output_fmts[i++] = MEDIA_BUS_FMT_UYYVYY16_0_5X48;
 
 		if (max_bpc >= 12 && info->bpc >= 12 &&
+		    (u64)mode->clock * 3 <= (u64)max_tmds_khz * 4 &&
 		    (info->hdmi.y420_dc_modes & DRM_EDID_YCBCR420_DC_36))
 			output_fmts[i++] = MEDIA_BUS_FMT_UYYVYY12_0_5X36;
 
 		if (max_bpc >= 10 && info->bpc >= 10 &&
+		    (u64)mode->clock * 5 <= (u64)max_tmds_khz * 8 &&
 		    (info->hdmi.y420_dc_modes & DRM_EDID_YCBCR420_DC_30))
 			output_fmts[i++] = MEDIA_BUS_FMT_UYYVYY10_0_5X30;
 
@@ -2794,7 +2925,8 @@ static u32 *dw_hdmi_bridge_atomic_get_output_bus_fmts(struct drm_bridge *bridge,
 	 * format is added after the deep color formats.
 	 */
 
-	if (max_bpc >= 16 && info->bpc == 16) {
+	if (max_bpc >= 16 && info->bpc == 16 &&
+	    (u64)mode->clock * 2 <= max_tmds_khz) {
 		if ((info->color_formats & BIT(DRM_OUTPUT_COLOR_FORMAT_YCBCR444)) &&
 		    (info->edid_hdmi_ycbcr444_dc_modes & DRM_EDID_HDMI_DC_48))
 			output_fmts[i++] = MEDIA_BUS_FMT_YUV16_1X48;
@@ -2803,24 +2935,30 @@ static u32 *dw_hdmi_bridge_atomic_get_output_bus_fmts(struct drm_bridge *bridge,
 	}
 
 	if (max_bpc >= 12 && info->bpc >= 12) {
-		if ((info->color_formats & BIT(DRM_OUTPUT_COLOR_FORMAT_YCBCR444)) &&
-		    (info->edid_hdmi_ycbcr444_dc_modes & DRM_EDID_HDMI_DC_36))
-			output_fmts[i++] = MEDIA_BUS_FMT_YUV12_1X36;
+		if ((u64)mode->clock * 3 <= (u64)max_tmds_khz * 2) {
+			if ((info->color_formats & BIT(DRM_OUTPUT_COLOR_FORMAT_YCBCR444)) &&
+			    (info->edid_hdmi_ycbcr444_dc_modes & DRM_EDID_HDMI_DC_36))
+				output_fmts[i++] = MEDIA_BUS_FMT_YUV12_1X36;
 
-		output_fmts[i++] = MEDIA_BUS_FMT_RGB121212_1X36;
+			output_fmts[i++] = MEDIA_BUS_FMT_RGB121212_1X36;
+		}
 
-		if (info->color_formats & BIT(DRM_OUTPUT_COLOR_FORMAT_YCBCR422))
+		if ((u64)mode->clock <= max_tmds_khz &&
+		    (info->color_formats & BIT(DRM_OUTPUT_COLOR_FORMAT_YCBCR422)))
 			output_fmts[i++] = MEDIA_BUS_FMT_UYVY12_1X24;
 	}
 
 	if (max_bpc >= 10 && info->bpc >= 10) {
-		if ((info->color_formats & BIT(DRM_OUTPUT_COLOR_FORMAT_YCBCR444)) &&
-		    (info->edid_hdmi_ycbcr444_dc_modes & DRM_EDID_HDMI_DC_30))
-			output_fmts[i++] = MEDIA_BUS_FMT_YUV10_1X30;
+		if ((u64)mode->clock * 5 <= (u64)max_tmds_khz * 4) {
+			if ((info->color_formats & BIT(DRM_OUTPUT_COLOR_FORMAT_YCBCR444)) &&
+			    (info->edid_hdmi_ycbcr444_dc_modes & DRM_EDID_HDMI_DC_30))
+				output_fmts[i++] = MEDIA_BUS_FMT_YUV10_1X30;
 
-		output_fmts[i++] = MEDIA_BUS_FMT_RGB101010_1X30;
+			output_fmts[i++] = MEDIA_BUS_FMT_RGB101010_1X30;
+		}
 
-		if (info->color_formats & BIT(DRM_OUTPUT_COLOR_FORMAT_YCBCR422)) {
+		if ((u64)mode->clock <= max_tmds_khz &&
+		    (info->color_formats & BIT(DRM_OUTPUT_COLOR_FORMAT_YCBCR422))) {
 			if (!(max_bpc >= 12 && info->bpc >= 12))
 				output_fmts[i++] = MEDIA_BUS_FMT_UYVY12_1X24;
 			output_fmts[i++] = MEDIA_BUS_FMT_UYVY10_1X20;
@@ -2906,11 +3044,9 @@ static u32 *dw_hdmi_bridge_atomic_get_input_bus_fmts(struct drm_bridge *bridge,
 	case MEDIA_BUS_FMT_RGB101010_1X30:
 		input_fmts[i++] = MEDIA_BUS_FMT_RGB101010_1X30;
 		input_fmts[i++] = MEDIA_BUS_FMT_YUV10_1X30;
-		input_fmts[i++] = MEDIA_BUS_FMT_UYVY10_1X20;
 		break;
 	case MEDIA_BUS_FMT_YUV10_1X30:
 		input_fmts[i++] = MEDIA_BUS_FMT_YUV10_1X30;
-		input_fmts[i++] = MEDIA_BUS_FMT_UYVY10_1X20;
 		input_fmts[i++] = MEDIA_BUS_FMT_RGB101010_1X30;
 		break;
 	case MEDIA_BUS_FMT_UYVY10_1X20:
@@ -2923,11 +3059,9 @@ static u32 *dw_hdmi_bridge_atomic_get_input_bus_fmts(struct drm_bridge *bridge,
 	case MEDIA_BUS_FMT_RGB121212_1X36:
 		input_fmts[i++] = MEDIA_BUS_FMT_RGB121212_1X36;
 		input_fmts[i++] = MEDIA_BUS_FMT_YUV12_1X36;
-		input_fmts[i++] = MEDIA_BUS_FMT_UYVY12_1X24;
 		break;
 	case MEDIA_BUS_FMT_YUV12_1X36:
 		input_fmts[i++] = MEDIA_BUS_FMT_YUV12_1X36;
-		input_fmts[i++] = MEDIA_BUS_FMT_UYVY12_1X24;
 		input_fmts[i++] = MEDIA_BUS_FMT_RGB121212_1X36;
 		break;
 	case MEDIA_BUS_FMT_UYVY12_1X24:
@@ -3108,9 +3242,17 @@ static const struct drm_edid *dw_hdmi_bridge_edid_read(struct drm_bridge *bridge
 static int dw_hdmi_bridge_hdmi_clear_hdr_drm_infoframe(struct drm_bridge *bridge)
 {
 	struct dw_hdmi *hdmi = bridge->driver_private;
+	bool was_active;
 
 	mutex_lock(&hdmi->mutex);
+	was_active = hdmi->custom_hdr_drm_active;
+	hdmi->custom_hdr_drm_active = false;
 	hdmi_clear_drm_infoframe(hdmi);
+	if (was_active && hdmi->bridge_is_on && hdmi->sink_is_hdmi &&
+	    hdmi->curr_conn &&
+	    !(hdmi->custom_vsi_active &&
+	      dw_hdmi_is_dolby_vsi(hdmi->custom_vsi, hdmi->custom_vsi_len)))
+		hdmi_config_AVI(hdmi, hdmi->curr_conn, &hdmi->previous_mode);
 	mutex_unlock(&hdmi->mutex);
 
 	return 0;
@@ -3120,6 +3262,7 @@ static int dw_hdmi_bridge_hdmi_write_hdr_drm_infoframe(struct drm_bridge *bridge
 							const u8 *buffer, size_t len)
 {
 	struct dw_hdmi *hdmi = bridge->driver_private;
+	bool was_active;
 
 	if (len < HDMI_INFOFRAME_HEADER_SIZE ||
 	    buffer[2] > HDMI_DRM_INFOFRAME_SIZE ||
@@ -3127,8 +3270,16 @@ static int dw_hdmi_bridge_hdmi_write_hdr_drm_infoframe(struct drm_bridge *bridge
 		return -EINVAL;
 
 	mutex_lock(&hdmi->mutex);
-	if (hdmi->sink_is_hdmi)
+	was_active = hdmi->custom_hdr_drm_active;
+	hdmi->custom_hdr_drm_active = true;
+	if (hdmi->sink_is_hdmi &&
+	    !(hdmi->custom_vsi_active &&
+	      dw_hdmi_is_dolby_vsi(hdmi->custom_vsi, hdmi->custom_vsi_len))) {
 		hdmi_write_drm_infoframe(hdmi, buffer);
+		if (!was_active && hdmi->bridge_is_on && hdmi->curr_conn)
+			hdmi_config_AVI(hdmi, hdmi->curr_conn,
+					&hdmi->previous_mode);
+	}
 	mutex_unlock(&hdmi->mutex);
 
 	return 0;
@@ -3157,7 +3308,7 @@ int dw_hdmi_bridge_write_vsi_infoframe(struct drm_bridge *bridge,
 				       const u8 *buffer, size_t len)
 {
 	struct dw_hdmi *hdmi;
-	bool was_custom;
+	bool was_custom, was_dolby, was_dolby_ll;
 
 	if (!bridge || bridge->funcs != &dw_hdmi_bridge_funcs)
 		return -ENODEV;
@@ -3167,15 +3318,41 @@ int dw_hdmi_bridge_write_vsi_infoframe(struct drm_bridge *bridge,
 	hdmi = bridge->driver_private;
 	mutex_lock(&hdmi->mutex);
 	was_custom = hdmi->custom_vsi_active;
+	was_dolby = was_custom &&
+		dw_hdmi_is_dolby_vsi(hdmi->custom_vsi, hdmi->custom_vsi_len);
+	was_dolby_ll = was_dolby &&
+		dw_hdmi_is_dolby_ll_vsi(hdmi->custom_vsi, hdmi->custom_vsi_len);
 	memcpy(hdmi->custom_vsi, buffer, len);
 	hdmi->custom_vsi_len = len;
 	hdmi->custom_vsi_active = true;
 	if (hdmi->bridge_is_on && hdmi->sink_is_hdmi) {
+		bool is_dolby = dw_hdmi_is_dolby_vsi(buffer, len);
+		bool is_dolby_ll = is_dolby &&
+			dw_hdmi_is_dolby_ll_vsi(buffer, len);
+		bool want_limited = !is_dolby &&
+			drm_default_rgb_quant_range(&hdmi->previous_mode) ==
+			HDMI_QUANTIZATION_RANGE_LIMITED;
 		bool in_place = was_custom &&
 			(hdmi_readb(hdmi, HDMI_FC_DATAUTO0) &
 			 HDMI_FC_DATAUTO0_VSD_MASK);
 
+		if (hdmi->hdmi_data.rgb_limited_range != want_limited) {
+			hdmi->hdmi_data.rgb_limited_range = want_limited;
+			hdmi_video_csc(hdmi);
+			dw_hdmi_update_csc_path(hdmi);
+		}
+		if (is_dolby && !was_dolby)
+			hdmi_clear_drm_infoframe(hdmi);
 		hdmi_write_vsi_infoframe(hdmi, buffer, len, in_place);
+		if (hdmi->curr_conn &&
+		    (!was_custom || was_dolby != is_dolby ||
+		     was_dolby_ll != is_dolby_ll)) {
+			hdmi_config_AVI(hdmi, hdmi->curr_conn,
+					&hdmi->previous_mode);
+			if (was_dolby && !is_dolby)
+				hdmi_config_drm_infoframe(hdmi,
+							  hdmi->curr_conn);
+		}
 	}
 	mutex_unlock(&hdmi->mutex);
 
@@ -3186,16 +3363,41 @@ EXPORT_SYMBOL_GPL(dw_hdmi_bridge_write_vsi_infoframe);
 void dw_hdmi_bridge_clear_vsi_infoframe(struct drm_bridge *bridge)
 {
 	struct dw_hdmi *hdmi;
+	bool was_dolby;
 
 	if (!bridge || bridge->funcs != &dw_hdmi_bridge_funcs)
 		return;
 
 	hdmi = bridge->driver_private;
 	mutex_lock(&hdmi->mutex);
+	was_dolby = hdmi->custom_vsi_active &&
+		dw_hdmi_is_dolby_vsi(hdmi->custom_vsi, hdmi->custom_vsi_len);
 	hdmi->custom_vsi_active = false;
 	hdmi->custom_vsi_len = 0;
-	if (hdmi->bridge_is_on && hdmi->sink_is_hdmi)
+	if (hdmi->bridge_is_on && hdmi->sink_is_hdmi) {
+		if (was_dolby) {
+			bool want_limited =
+				drm_default_rgb_quant_range(&hdmi->previous_mode) ==
+				HDMI_QUANTIZATION_RANGE_LIMITED;
+
+			if (hdmi->hdmi_data.rgb_limited_range != want_limited) {
+				hdmi->hdmi_data.rgb_limited_range = want_limited;
+				hdmi_video_csc(hdmi);
+				dw_hdmi_update_csc_path(hdmi);
+			}
+		}
 		hdmi_clear_vsi_infoframe(hdmi);
+		if (hdmi->curr_conn) {
+			hdmi_config_AVI(hdmi, hdmi->curr_conn,
+					&hdmi->previous_mode);
+			hdmi_config_vendor_specific_infoframe(hdmi,
+							      hdmi->curr_conn,
+							      &hdmi->previous_mode);
+			if (was_dolby)
+				hdmi_config_drm_infoframe(hdmi,
+							  hdmi->curr_conn);
+		}
+	}
 	mutex_unlock(&hdmi->mutex);
 }
 EXPORT_SYMBOL_GPL(dw_hdmi_bridge_clear_vsi_infoframe);
