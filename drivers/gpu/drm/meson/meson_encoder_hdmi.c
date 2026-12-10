@@ -25,11 +25,13 @@
 #include <drm/drm_edid.h>
 #include <drm/drm_probe_helper.h>
 #include <drm/drm_simple_kms_helper.h>
+#include <drm/bridge/dw_hdmi.h>
 #include <drm/display/drm_hdmi_helper.h>
 
 #include <linux/media-bus-format.h>
 #include <linux/videodev2.h>
 
+#include "meson_dovi.h"
 #include "meson_drv.h"
 #include "meson_registers.h"
 #include "meson_vclk.h"
@@ -489,7 +491,7 @@ static void meson_encoder_hdmi_hpd_notify(struct drm_bridge *bridge,
 {
 	struct meson_encoder_hdmi *encoder_hdmi = bridge_to_meson_encoder_hdmi(bridge);
 
-	if (!encoder_hdmi->cec_notifier)
+	if (!encoder_hdmi->cec_notifier && !encoder_hdmi->priv->dovi)
 		return;
 
 	if (status == connector_status_connected) {
@@ -509,12 +511,21 @@ static void meson_encoder_hdmi_hpd_notify(struct drm_bridge *bridge,
 		 * drm_edid_connector_update().
 		 */
 		edid = drm_edid_raw(drm_edid);
+		if (edid && drm_edid_valid(drm_edid))
+			meson_dovi_update_edid(encoder_hdmi->priv,
+					       (const u8 *)edid,
+					       (size_t)(1 + edid->extensions) * 128);
 
-		cec_notifier_set_phys_addr_from_edid(encoder_hdmi->cec_notifier, edid);
+		if (encoder_hdmi->cec_notifier)
+			cec_notifier_set_phys_addr_from_edid(encoder_hdmi->cec_notifier,
+							     edid);
 
 		drm_edid_free(drm_edid);
-	} else
-		cec_notifier_phys_addr_invalidate(encoder_hdmi->cec_notifier);
+	} else {
+		meson_dovi_update_edid(encoder_hdmi->priv, NULL, 0);
+		if (encoder_hdmi->cec_notifier)
+			cec_notifier_phys_addr_invalidate(encoder_hdmi->cec_notifier);
+	}
 }
 
 static const struct drm_bridge_funcs meson_encoder_hdmi_bridge_funcs = {
@@ -698,6 +709,22 @@ void meson_encoder_hdmi_update_hdr(struct meson_drm *priv,
 	}
 
 	next_bridge->funcs->hdmi_write_hdr_drm_infoframe(next_bridge, buffer, len);
+}
+
+void meson_encoder_hdmi_update_vsi(struct meson_drm *priv,
+				   const u8 *vsif, size_t len)
+{
+	struct meson_encoder_hdmi *encoder_hdmi = priv->encoders[MESON_ENC_HDMI];
+	struct drm_bridge *next_bridge;
+
+	if (!encoder_hdmi || !encoder_hdmi->bridge.next_bridge)
+		return;
+
+	next_bridge = encoder_hdmi->bridge.next_bridge;
+	if (vsif && len >= 7)
+		dw_hdmi_bridge_write_vsi_infoframe(next_bridge, vsif, len);
+	else
+		dw_hdmi_bridge_clear_vsi_infoframe(next_bridge);
 }
 
 void meson_encoder_hdmi_remove(struct meson_drm *priv)

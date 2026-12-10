@@ -10,8 +10,10 @@
  */
 
 #include <linux/bitfield.h>
+#include <linux/device.h>
 #include <linux/soc/amlogic/meson-canvas.h>
 
+#include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
 #include <drm/drm_device.h>
 #include <drm/drm_print.h>
@@ -19,6 +21,7 @@
 #include <drm/drm_vblank.h>
 
 #include "meson_crtc.h"
+#include "meson_dovi.h"
 #include "meson_encoder_hdmi.h"
 #include "meson_plane.h"
 #include "meson_registers.h"
@@ -32,10 +35,20 @@
 
 /* CRTC definition */
 
+struct meson_crtc_state {
+	struct drm_crtc_state base;
+	enum meson_dovi_output_mode dovi_mode;
+	struct drm_property_blob *dovi_rpu;
+};
+
+#define to_meson_crtc_state(x) container_of(x, struct meson_crtc_state, base)
+
 struct meson_crtc {
 	struct drm_crtc base;
 	struct drm_pending_vblank_event *event;
 	struct meson_drm *priv;
+	struct drm_property *dovi_mode_prop;
+	struct drm_property *dovi_rpu_prop;
 	void (*enable_osd1)(struct meson_drm *priv);
 	void (*enable_vd1)(struct meson_drm *priv);
 	void (*enable_osd1_afbc)(struct meson_drm *priv);
@@ -43,8 +56,17 @@ struct meson_crtc {
 	unsigned int viu_offset;
 	bool vsync_forced;
 	bool vsync_disabled;
+	bool dovi_vblank_ref;
 };
 #define to_meson_crtc(x) container_of(x, struct meson_crtc, base)
+
+static const struct drm_prop_enum_list meson_dovi_mode_enum_list[] = {
+	{ MESON_DOVI_MODE_OFF, "off" },
+	{ MESON_DOVI_MODE_TV_LED, "tv-led" },
+	{ MESON_DOVI_MODE_LLDV_YUV422, "lldv-yuv422" },
+	{ MESON_DOVI_MODE_LLDV_RGB444, "lldv-rgb444" },
+	{ MESON_DOVI_MODE_HDR10, "hdr10" },
+};
 
 /* CRTC */
 
@@ -70,16 +92,105 @@ static void meson_crtc_disable_vblank(struct drm_crtc *crtc)
 	}
 }
 
+static void meson_crtc_reset(struct drm_crtc *crtc)
+{
+	struct meson_crtc_state *state;
+
+	if (crtc->state) {
+		state = to_meson_crtc_state(crtc->state);
+		drm_property_blob_put(state->dovi_rpu);
+		__drm_atomic_helper_crtc_destroy_state(crtc->state);
+		kfree(state);
+		crtc->state = NULL;
+	}
+
+	state = kzalloc_obj(*state);
+	if (!state)
+		return;
+
+	__drm_atomic_helper_crtc_reset(crtc, &state->base);
+}
+
+static struct drm_crtc_state *meson_crtc_duplicate_state(struct drm_crtc *crtc)
+{
+	struct meson_crtc_state *old, *copy;
+
+	if (WARN_ON(!crtc->state))
+		return NULL;
+
+	old = to_meson_crtc_state(crtc->state);
+	copy = kzalloc_obj(*copy);
+	if (!copy)
+		return NULL;
+
+	__drm_atomic_helper_crtc_duplicate_state(crtc, &copy->base);
+	copy->dovi_mode = old->dovi_mode;
+	copy->dovi_rpu = old->dovi_rpu ? drm_property_blob_get(old->dovi_rpu) : NULL;
+	return &copy->base;
+}
+
+static void meson_crtc_destroy_state(struct drm_crtc *crtc,
+				     struct drm_crtc_state *s)
+{
+	struct meson_crtc_state *state = to_meson_crtc_state(s);
+
+	drm_property_blob_put(state->dovi_rpu);
+	__drm_atomic_helper_crtc_destroy_state(s);
+	kfree(state);
+}
+
+static int meson_crtc_atomic_set_property(struct drm_crtc *crtc,
+					  struct drm_crtc_state *s,
+					  struct drm_property *property,
+					  uint64_t val)
+{
+	struct meson_crtc *meson_crtc = to_meson_crtc(crtc);
+	struct meson_crtc_state *state = to_meson_crtc_state(s);
+	bool replaced = false;
+
+	if (property == meson_crtc->dovi_mode_prop) {
+		state->dovi_mode = (enum meson_dovi_output_mode)val;
+		return 0;
+	}
+	if (property == meson_crtc->dovi_rpu_prop)
+		return drm_property_replace_blob_from_id(crtc->dev,
+							 &state->dovi_rpu,
+							 val,
+							 MESON_DOVI_WORK_BUF_SIZE,
+							 -1, 1, &replaced);
+	return -EINVAL;
+}
+
+static int meson_crtc_atomic_get_property(struct drm_crtc *crtc,
+					  const struct drm_crtc_state *s,
+					  struct drm_property *property,
+					  uint64_t *val)
+{
+	struct meson_crtc *meson_crtc = to_meson_crtc(crtc);
+	const struct meson_crtc_state *state = to_meson_crtc_state(s);
+
+	if (property == meson_crtc->dovi_mode_prop) {
+		*val = state->dovi_mode;
+		return 0;
+	}
+	if (property == meson_crtc->dovi_rpu_prop) {
+		*val = state->dovi_rpu ? state->dovi_rpu->base.id : 0;
+		return 0;
+	}
+	return -EINVAL;
+}
+
 static const struct drm_crtc_funcs meson_crtc_funcs = {
-	.atomic_destroy_state	= drm_atomic_helper_crtc_destroy_state,
-	.atomic_duplicate_state = drm_atomic_helper_crtc_duplicate_state,
+	.atomic_destroy_state	= meson_crtc_destroy_state,
+	.atomic_duplicate_state = meson_crtc_duplicate_state,
+	.atomic_set_property	= meson_crtc_atomic_set_property,
+	.atomic_get_property	= meson_crtc_atomic_get_property,
 	.destroy		= drm_crtc_cleanup,
 	.page_flip		= drm_atomic_helper_page_flip,
-	.reset			= drm_atomic_helper_crtc_reset,
+	.reset			= meson_crtc_reset,
 	.set_config             = drm_atomic_helper_set_config,
 	.enable_vblank		= meson_crtc_enable_vblank,
 	.disable_vblank		= meson_crtc_disable_vblank,
-
 };
 
 static void meson_g12a_crtc_atomic_enable(struct drm_crtc *crtc,
@@ -151,8 +262,16 @@ static void meson_g12a_crtc_atomic_disable(struct drm_crtc *crtc,
 {
 	struct meson_crtc *meson_crtc = to_meson_crtc(crtc);
 	struct meson_drm *priv = meson_crtc->priv;
+	unsigned long flags;
 
 	DRM_DEBUG_DRIVER("\n");
+
+	spin_lock_irqsave(&crtc->dev->event_lock, flags);
+	if (meson_crtc->dovi_vblank_ref) {
+		meson_crtc->dovi_vblank_ref = false;
+		drm_crtc_vblank_put(crtc);
+	}
+	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
 
 	drm_crtc_vblank_off(crtc);
 
@@ -226,7 +345,87 @@ static void meson_crtc_atomic_flush(struct drm_crtc *crtc,
 	priv->viu.osd1_commit = true;
 	priv->viu.vd1_commit = true;
 
+	if (priv->dovi && crtc->state) {
+		struct meson_crtc_state *mstate = to_meson_crtc_state(crtc->state);
+		const u8 *rpu = mstate->dovi_rpu ? mstate->dovi_rpu->data : NULL;
+		size_t rpu_len = mstate->dovi_rpu ? mstate->dovi_rpu->length : 0;
+		u8 vsif[32];
+		size_t vsif_len = 0;
+		bool needs_vsync = false;
+		int ret;
+
+		ret = meson_dovi_prepare_frame(priv, mstate->dovi_mode,
+					       rpu, rpu_len,
+					       crtc->state->mode.hdisplay,
+					       crtc->state->mode.vdisplay,
+					       false, false,
+					       vsif, &vsif_len,
+					       &needs_vsync);
+		if (ret) {
+			dev_warn_ratelimited(priv->dev,
+					     "dovi: prepare_frame failed (%d)\n",
+					     ret);
+		} else {
+			if (vsif_len > 0 &&
+			    vsif_len <= sizeof(priv->dovi->last_vsi)) {
+				if (!priv->dovi->vsi_sent ||
+				    priv->dovi->last_vsi_len != vsif_len ||
+				    memcmp(priv->dovi->last_vsi, vsif,
+					   vsif_len) != 0) {
+					meson_encoder_hdmi_update_vsi(priv,
+								      vsif,
+								      vsif_len);
+					memcpy(priv->dovi->last_vsi, vsif,
+					       vsif_len);
+					priv->dovi->last_vsi_len = vsif_len;
+					priv->dovi->vsi_sent = true;
+				}
+			} else if (priv->dovi->vsi_sent) {
+				meson_encoder_hdmi_update_vsi(priv, NULL, 0);
+				priv->dovi->vsi_sent = false;
+				priv->dovi->last_vsi_len = 0;
+			}
+
+			if (needs_vsync && drm_crtc_vblank_get(crtc) == 0) {
+				unsigned long flags;
+				bool dup;
+
+				spin_lock_irqsave(&crtc->dev->event_lock, flags);
+				dup = meson_crtc->dovi_vblank_ref;
+				meson_crtc->dovi_vblank_ref = true;
+				spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+				if (dup)
+					drm_crtc_vblank_put(crtc);
+			}
+		}
+	}
+
 	meson_encoder_hdmi_update_hdr(priv, state);
+}
+
+static int meson_g12a_crtc_atomic_check(struct drm_crtc *crtc,
+					struct drm_atomic_commit *state)
+{
+	struct meson_crtc *meson_crtc = to_meson_crtc(crtc);
+	struct drm_crtc_state *new_crtc_state =
+		drm_atomic_get_new_crtc_state(state, crtc);
+
+	if (IS_ENABLED(CONFIG_DRM_MESON_DOVI) && meson_crtc->priv->dovi &&
+	    new_crtc_state) {
+		const struct meson_crtc_state *mstate =
+			to_meson_crtc_state(new_crtc_state);
+		const u8 *rpu = mstate->dovi_rpu ? mstate->dovi_rpu->data : NULL;
+		size_t rpu_len = mstate->dovi_rpu ? mstate->dovi_rpu->length : 0;
+		int ret;
+
+		ret = meson_dovi_validate_state(meson_crtc->priv,
+						mstate->dovi_mode,
+						rpu, rpu_len);
+		if (ret)
+			return ret;
+	}
+
+	return 0;
 }
 
 static const struct drm_crtc_helper_funcs meson_crtc_helper_funcs = {
@@ -237,6 +436,7 @@ static const struct drm_crtc_helper_funcs meson_crtc_helper_funcs = {
 };
 
 static const struct drm_crtc_helper_funcs meson_g12a_crtc_helper_funcs = {
+	.atomic_check	= meson_g12a_crtc_atomic_check,
 	.atomic_begin	= meson_crtc_atomic_begin,
 	.atomic_flush	= meson_crtc_atomic_flush,
 	.atomic_enable	= meson_g12a_crtc_atomic_enable,
@@ -660,6 +860,8 @@ void meson_crtc_irq(struct meson_drm *priv)
 		priv->viu.vd1_commit = false;
 	}
 
+	meson_dovi_hw_commit_vsync(priv);
+
 	if (meson_crtc->vsync_disabled)
 		return;
 
@@ -671,7 +873,38 @@ void meson_crtc_irq(struct meson_drm *priv)
 		drm_crtc_vblank_put(priv->crtc);
 		meson_crtc->event = NULL;
 	}
+	if (meson_crtc->dovi_vblank_ref) {
+		meson_crtc->dovi_vblank_ref = false;
+		drm_crtc_vblank_put(priv->crtc);
+	}
 	spin_unlock_irqrestore(&priv->drm->event_lock, flags);
+}
+
+static void meson_crtc_attach_dovi_props(struct meson_drm *priv,
+					 struct meson_crtc *meson_crtc)
+{
+	struct drm_crtc *crtc = &meson_crtc->base;
+
+	if (!IS_ENABLED(CONFIG_DRM_MESON_DOVI))
+		return;
+
+	meson_crtc->dovi_mode_prop =
+		drm_property_create_enum(priv->drm, DRM_MODE_PROP_ATOMIC,
+					 "DOVI_OUTPUT_MODE",
+					 meson_dovi_mode_enum_list,
+					 ARRAY_SIZE(meson_dovi_mode_enum_list));
+	if (meson_crtc->dovi_mode_prop)
+		drm_object_attach_property(&crtc->base,
+					   meson_crtc->dovi_mode_prop,
+					   MESON_DOVI_MODE_OFF);
+
+	meson_crtc->dovi_rpu_prop =
+		drm_property_create(priv->drm,
+				    DRM_MODE_PROP_BLOB | DRM_MODE_PROP_ATOMIC,
+				    "DOVI_RPU_METADATA", 0);
+	if (meson_crtc->dovi_rpu_prop)
+		drm_object_attach_property(&crtc->base,
+					   meson_crtc->dovi_rpu_prop, 0);
 }
 
 int meson_crtc_create(struct meson_drm *priv)
@@ -704,6 +937,7 @@ int meson_crtc_create(struct meson_drm *priv)
 		meson_crtc->disable_osd1_afbc =
 					meson_viu_g12a_disable_osd1_afbc;
 		drm_crtc_helper_add(crtc, &meson_g12a_crtc_helper_funcs);
+		meson_crtc_attach_dovi_props(priv, meson_crtc);
 	} else {
 		meson_crtc->enable_osd1 = meson_crtc_enable_osd1;
 		meson_crtc->enable_vd1 = meson_crtc_enable_vd1;

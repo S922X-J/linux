@@ -28,6 +28,7 @@
 #include <drm/drm_vblank.h>
 
 #include "meson_crtc.h"
+#include "meson_dovi.h"
 #include "meson_drv.h"
 #include "meson_overlay.h"
 #include "meson_plane.h"
@@ -336,13 +337,17 @@ static int meson_drv_bind_master(struct device *dev, bool has_components)
 	if (ret)
 		goto exit_afbcd;
 
-	ret = meson_crtc_create(priv);
+	ret = meson_dovi_init(priv);
 	if (ret)
 		goto exit_afbcd;
 
+	ret = meson_crtc_create(priv);
+	if (ret)
+		goto exit_dovi;
+
 	ret = request_irq(priv->vsync_irq, meson_irq, 0, drm->driver->name, drm);
 	if (ret)
-		goto exit_afbcd;
+		goto exit_dovi;
 
 	drm_mode_config_reset(drm);
 
@@ -360,6 +365,8 @@ static int meson_drv_bind_master(struct device *dev, bool has_components)
 
 uninstall_irq:
 	free_irq(priv->vsync_irq, drm);
+exit_dovi:
+	meson_dovi_fini(priv);
 exit_afbcd:
 	if (priv->afbcd.ops)
 		priv->afbcd.ops->exit(priv);
@@ -412,6 +419,8 @@ static void meson_drv_unbind(struct device *dev)
 	meson_encoder_cvbs_remove(priv);
 
 	component_unbind_all(dev, drm);
+
+	meson_dovi_fini(priv);
 
 	if (priv->afbcd.ops)
 		priv->afbcd.ops->exit(priv);

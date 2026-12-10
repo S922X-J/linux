@@ -12,6 +12,8 @@ struct drm_atomic_commit;
 int meson_encoder_hdmi_probe(struct meson_drm *priv);
 void meson_encoder_hdmi_update_hdr(struct meson_drm *priv,
 				   struct drm_atomic_commit *state);
+void meson_encoder_hdmi_update_vsi(struct meson_drm *priv,
+				   const u8 *vsif, size_t len);
 void meson_encoder_hdmi_remove(struct meson_drm *priv);
 
 #endif /* __MESON_ENCODER_HDMI_H */
