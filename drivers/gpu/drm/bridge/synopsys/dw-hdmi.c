@@ -171,6 +171,9 @@ struct dw_hdmi {
 	bool disabled;			/* DRM has disabled our bridge */
 	bool bridge_is_on;		/* indicates the bridge is on */
 	bool rxsense;			/* rxsense state */
+	bool custom_vsi_active;		/* vendor VSIF override active */
+	u8 custom_vsi[31];
+	size_t custom_vsi_len;
 	u8 phy_mask;			/* desired phy int mask settings */
 	u8 mc_clkdis;			/* clock disable register */
 
@@ -1933,6 +1936,58 @@ static void hdmi_config_AVI(struct dw_hdmi *hdmi,
 	hdmi_writeb(hdmi, (frame.right_bar >> 8) & 0xff, HDMI_FC_AVISRB1);
 }
 
+static void hdmi_clear_vsi_infoframe(struct dw_hdmi *hdmi)
+{
+	hdmi_mask_writeb(hdmi, 0, HDMI_FC_DATAUTO0, HDMI_FC_DATAUTO0_VSD_OFFSET,
+			 HDMI_FC_DATAUTO0_VSD_MASK);
+}
+
+static void hdmi_write_vsi_infoframe(struct dw_hdmi *hdmi,
+				     const u8 *buffer, size_t len,
+				     bool in_place)
+{
+	size_t payload_len, i;
+
+	if (!in_place)
+		hdmi_clear_vsi_infoframe(hdmi);
+
+	/* Set the length of HDMI vendor specific InfoFrame payload */
+	hdmi_writeb(hdmi, buffer[2], HDMI_FC_VSDSIZE);
+
+	/* Set 24bit IEEE Registration Identifier */
+	hdmi_writeb(hdmi, buffer[4], HDMI_FC_VSDIEEEID0);
+	hdmi_writeb(hdmi, buffer[5], HDMI_FC_VSDIEEEID1);
+	hdmi_writeb(hdmi, buffer[6], HDMI_FC_VSDIEEEID2);
+
+	payload_len = min_t(size_t, len > 7 ? len - 7 : 0, 24);
+	for (i = 0; i < payload_len; i++)
+		hdmi_writeb(hdmi, buffer[7 + i], HDMI_FC_VSDPAYLOAD0 + i);
+	for (; i < 24; i++)
+		hdmi_writeb(hdmi, 0, HDMI_FC_VSDPAYLOAD0 + i);
+
+	if (!in_place) {
+		if (hdmi->custom_vsi_active) {
+			/* Transmit dynamic vendor metadata on every frame */
+			hdmi_writeb(hdmi, 0, HDMI_FC_DATAUTO1);
+			hdmi_writeb(hdmi, 0x10, HDMI_FC_DATAUTO2);
+			hdmi_modb(hdmi, HDMI_FC_PACKET_TX_EN_VSD_ENABLE,
+				  HDMI_FC_PACKET_TX_EN_VSD_MASK,
+				  HDMI_FC_PACKET_TX_EN);
+		} else {
+			/* Packet frame interpolation */
+			hdmi_writeb(hdmi, 1, HDMI_FC_DATAUTO1);
+
+			/* Auto packets per frame and line spacing */
+			hdmi_writeb(hdmi, 0x11, HDMI_FC_DATAUTO2);
+		}
+
+		/* Configures the Frame Composer On RDRB mode */
+		hdmi_mask_writeb(hdmi, 1, HDMI_FC_DATAUTO0,
+				 HDMI_FC_DATAUTO0_VSD_OFFSET,
+				 HDMI_FC_DATAUTO0_VSD_MASK);
+	}
+}
+
 static void hdmi_config_vendor_specific_infoframe(struct dw_hdmi *hdmi,
 						  const struct drm_connector *connector,
 						  const struct drm_display_mode *mode)
@@ -1940,6 +1995,12 @@ static void hdmi_config_vendor_specific_infoframe(struct dw_hdmi *hdmi,
 	struct hdmi_vendor_infoframe frame;
 	u8 buffer[10];
 	ssize_t err;
+
+	if (hdmi->custom_vsi_active) {
+		hdmi_write_vsi_infoframe(hdmi, hdmi->custom_vsi,
+					 hdmi->custom_vsi_len, false);
+		return;
+	}
 
 	err = drm_hdmi_vendor_infoframe_from_display_mode(&frame, connector,
 							  mode);
@@ -1958,33 +2019,8 @@ static void hdmi_config_vendor_specific_infoframe(struct dw_hdmi *hdmi,
 			err);
 		return;
 	}
-	hdmi_mask_writeb(hdmi, 0, HDMI_FC_DATAUTO0, HDMI_FC_DATAUTO0_VSD_OFFSET,
-			HDMI_FC_DATAUTO0_VSD_MASK);
 
-	/* Set the length of HDMI vendor specific InfoFrame payload */
-	hdmi_writeb(hdmi, buffer[2], HDMI_FC_VSDSIZE);
-
-	/* Set 24bit IEEE Registration Identifier */
-	hdmi_writeb(hdmi, buffer[4], HDMI_FC_VSDIEEEID0);
-	hdmi_writeb(hdmi, buffer[5], HDMI_FC_VSDIEEEID1);
-	hdmi_writeb(hdmi, buffer[6], HDMI_FC_VSDIEEEID2);
-
-	/* Set HDMI_Video_Format and HDMI_VIC/3D_Structure */
-	hdmi_writeb(hdmi, buffer[7], HDMI_FC_VSDPAYLOAD0);
-	hdmi_writeb(hdmi, buffer[8], HDMI_FC_VSDPAYLOAD1);
-
-	if (frame.s3d_struct >= HDMI_3D_STRUCTURE_SIDE_BY_SIDE_HALF)
-		hdmi_writeb(hdmi, buffer[9], HDMI_FC_VSDPAYLOAD2);
-
-	/* Packet frame interpolation */
-	hdmi_writeb(hdmi, 1, HDMI_FC_DATAUTO1);
-
-	/* Auto packets per frame and line spacing */
-	hdmi_writeb(hdmi, 0x11, HDMI_FC_DATAUTO2);
-
-	/* Configures the Frame Composer On RDRB mode */
-	hdmi_mask_writeb(hdmi, 1, HDMI_FC_DATAUTO0, HDMI_FC_DATAUTO0_VSD_OFFSET,
-			HDMI_FC_DATAUTO0_VSD_MASK);
+	hdmi_write_vsi_infoframe(hdmi, buffer, err, false);
 }
 
 static void hdmi_clear_drm_infoframe(struct dw_hdmi *hdmi)
@@ -3116,6 +3152,53 @@ static const struct drm_bridge_funcs dw_hdmi_bridge_funcs = {
 	.hdmi_clear_hdr_drm_infoframe = dw_hdmi_bridge_hdmi_clear_hdr_drm_infoframe,
 	.hdmi_write_hdr_drm_infoframe = dw_hdmi_bridge_hdmi_write_hdr_drm_infoframe,
 };
+
+int dw_hdmi_bridge_write_vsi_infoframe(struct drm_bridge *bridge,
+				       const u8 *buffer, size_t len)
+{
+	struct dw_hdmi *hdmi;
+	bool was_custom;
+
+	if (!bridge || bridge->funcs != &dw_hdmi_bridge_funcs)
+		return -ENODEV;
+	if (!buffer || len < 7 || len > 31)
+		return -EINVAL;
+
+	hdmi = bridge->driver_private;
+	mutex_lock(&hdmi->mutex);
+	was_custom = hdmi->custom_vsi_active;
+	memcpy(hdmi->custom_vsi, buffer, len);
+	hdmi->custom_vsi_len = len;
+	hdmi->custom_vsi_active = true;
+	if (hdmi->bridge_is_on && hdmi->sink_is_hdmi) {
+		bool in_place = was_custom &&
+			(hdmi_readb(hdmi, HDMI_FC_DATAUTO0) &
+			 HDMI_FC_DATAUTO0_VSD_MASK);
+
+		hdmi_write_vsi_infoframe(hdmi, buffer, len, in_place);
+	}
+	mutex_unlock(&hdmi->mutex);
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(dw_hdmi_bridge_write_vsi_infoframe);
+
+void dw_hdmi_bridge_clear_vsi_infoframe(struct drm_bridge *bridge)
+{
+	struct dw_hdmi *hdmi;
+
+	if (!bridge || bridge->funcs != &dw_hdmi_bridge_funcs)
+		return;
+
+	hdmi = bridge->driver_private;
+	mutex_lock(&hdmi->mutex);
+	hdmi->custom_vsi_active = false;
+	hdmi->custom_vsi_len = 0;
+	if (hdmi->bridge_is_on && hdmi->sink_is_hdmi)
+		hdmi_clear_vsi_infoframe(hdmi);
+	mutex_unlock(&hdmi->mutex);
+}
+EXPORT_SYMBOL_GPL(dw_hdmi_bridge_clear_vsi_infoframe);
 
 /* -----------------------------------------------------------------------------
  * IRQ Handling

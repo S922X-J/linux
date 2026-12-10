@@ -6,10 +6,12 @@
 #ifndef __DW_HDMI__
 #define __DW_HDMI__
 
+#include <linux/errno.h>
 #include <sound/hdmi-codec.h>
 
 struct drm_display_info;
 struct drm_display_mode;
+struct drm_bridge;
 struct drm_encoder;
 struct dw_hdmi;
 struct platform_device;
@@ -223,5 +225,21 @@ bool dw_hdmi_bus_fmt_is_420(struct dw_hdmi *hdmi);
 unsigned long dw_hdmi_get_tmds_clock(struct dw_hdmi *hdmi);
 
 const struct dw_hdmi_plat_data *dw_hdmi_to_plat_data(struct dw_hdmi *hdmi);
+#if IS_REACHABLE(CONFIG_DRM_DW_HDMI)
+int dw_hdmi_bridge_write_vsi_infoframe(struct drm_bridge *bridge,
+				       const u8 *buffer, size_t len);
+void dw_hdmi_bridge_clear_vsi_infoframe(struct drm_bridge *bridge);
+#else
+static inline int dw_hdmi_bridge_write_vsi_infoframe(struct drm_bridge *bridge,
+						     const u8 *buffer,
+						     size_t len)
+{
+	return -ENODEV;
+}
+
+static inline void dw_hdmi_bridge_clear_vsi_infoframe(struct drm_bridge *bridge)
+{
+}
+#endif
 
 #endif /* __IMX_HDMI_H__ */
