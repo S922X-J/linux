@@ -10,6 +10,10 @@
 #include <linux/irqreturn.h>
 #include <linux/regmap.h>
 #include <linux/list.h>
+#include <linux/mutex.h>
+#include <linux/spinlock.h>
+#include <linux/wait.h>
+#include <linux/workqueue.h>
 #include <media/videobuf2-v4l2.h>
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-device.h>
@@ -64,8 +68,23 @@ struct amvdec_session;
  * @esparser_reset: RESET for the PARSER
  * @vdev_dec: video device for the decoder
  * @v4l2_dev: v4l2 device
- * @cur_sess: current decoding session
+ * @cur_sess: current single-instance decoding session
  * @lock: video device lock
+ * @irq: vdec interrupt number
+ * @sched_lock: spinlock protecting multi-instance scheduler state
+ * @active_sessions: list of active multi-instance sessions
+ * @running_sess: multi-instance session currently executing on hardware
+ * @sched_work: round-robin scheduler work item
+ * @run_timeout_work: watchdog work item for hung hardware runs
+ * @sched_wq: waitqueue signaled when a multi-instance run completes
+ * @timeout_in_progress: true while timeout/quiesce recovery owns the hardware
+ * @run_seq: monotonic generation counter for multi-instance runs
+ * @timeout_seq: run generation currently armed on @run_timeout_work
+ * @timeout_deadline: jiffies deadline for the armed @run_timeout_work
+ * @active_multi_sessions: number of active multi-instance sessions
+ * @hevc_power_lock: mutex protecting HEVC power refcount and firmware state
+ * @hevc_power_refcnt: power reference count for multi-instance HEVC sessions
+ * @loaded_hevc_fw: firmware path currently loaded in HEVC IMEM
  */
 struct amvdec_core {
 	void __iomem *dos_base;
@@ -91,6 +110,24 @@ struct amvdec_core {
 
 	struct amvdec_session *cur_sess;
 	struct mutex lock;
+
+	int irq;
+
+	spinlock_t sched_lock; /* protects multi-instance scheduler state */
+	struct list_head active_sessions;
+	struct amvdec_session *running_sess;
+	struct work_struct sched_work;
+	struct delayed_work run_timeout_work;
+	wait_queue_head_t sched_wq;
+	bool timeout_in_progress;
+	u64 run_seq;
+	u64 timeout_seq;
+	unsigned long timeout_deadline;
+	unsigned int active_multi_sessions;
+
+	struct mutex hevc_power_lock; /* protects HEVC power refcount and fw */
+	unsigned int hevc_power_refcnt;
+	const char *loaded_hevc_fw;
 };
 
 /**
@@ -122,6 +159,9 @@ struct amvdec_ops {
  *	     in pair with @can_recycle
  * @drain: optional call if the codec has a custom way of draining
  * @resume: optional call to resume after a resolution change
+ * @can_run: optional call to test if a multi-instance session can run now
+ * @run: optional call to program and start one AU on hardware
+ * @timeout: optional call on multi-instance run timeout to request DPB resync
  * @eos_sequence: optional call to get an end sequence to send to esparser
  *		  for flush. Mutually exclusive with @drain.
  * @isr: mandatory call when the ISR triggers
@@ -137,6 +177,9 @@ struct amvdec_codec_ops {
 	void (*recycle)(struct amvdec_core *core, u32 buf_idx);
 	void (*drain)(struct amvdec_session *sess);
 	void (*resume)(struct amvdec_session *sess);
+	bool (*can_run)(struct amvdec_session *sess);
+	int (*run)(struct amvdec_session *sess);
+	void (*timeout)(struct amvdec_session *sess);
 	const u8 * (*eos_sequence)(u32 *len);
 	irqreturn_t (*isr)(struct amvdec_session *sess);
 	irqreturn_t (*threaded_isr)(struct amvdec_session *sess);
@@ -225,6 +268,15 @@ enum amvdec_status {
  * @last_offset: tracks last offset of vififo
  * @wrap_count: number of times the vififo wrapped around
  * @fw_idx_to_vb2_idx: firmware buffer index to vb2 buffer index
+ * @sched_node: node in core->active_sessions for multi-instance scheduling
+ * @multi_instance: true if session uses time-sliced frame-based decoding
+ * @in_sched_list: true while linked on core->active_sessions
+ * @stopping: true once stop_streaming has quiesced this session
+ * @cur_src_buf: OUTPUT buffer currently executing on hardware
+ * @held_src_buf: OUTPUT buffer held for replay after resume or backpressure
+ * @dst_qbuf_seq: sequence counter incremented when a CAPTURE buffer is queued
+ * @eos_sent: true once V4L2_EVENT_EOS has been queued for this stream
+ * @need_last_buf: true when EOS occurred with no CAPTURE buffer ready for LAST
  * @status: current decoding status
  * @priv: codec private data
  */
@@ -282,6 +334,16 @@ struct amvdec_session {
 	u32 wrap_count;
 	u32 fw_idx_to_vb2_idx[32];
 
+	struct list_head sched_node;
+	bool multi_instance;
+	bool in_sched_list;
+	bool stopping;
+	struct vb2_v4l2_buffer *cur_src_buf;
+	struct vb2_v4l2_buffer *held_src_buf;
+	atomic_t dst_qbuf_seq;
+	bool eos_sent;
+	bool need_last_buf;
+
 	enum amvdec_status status;
 	void *priv;
 };
@@ -312,5 +374,6 @@ static inline bool amvdec_pixfmt_matches_bitdepth(u32 pixfmt, u32 bitdepth)
 }
 
 u32 amvdec_get_output_size(struct amvdec_session *sess);
+void amvdec_multi_run_done(struct amvdec_session *sess);
 
 #endif

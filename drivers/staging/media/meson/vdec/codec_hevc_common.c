@@ -66,36 +66,26 @@ static void codec_hevc_setup_buffers_gxbb(struct amvdec_session *sess,
 					  int is_10bit)
 {
 	struct amvdec_core *core = sess->core;
-	struct v4l2_m2m_buffer *buf;
-	u32 buf_num = v4l2_m2m_num_dst_bufs_ready(sess->m2m_ctx);
 	dma_addr_t buf_y_paddr = 0;
-	dma_addr_t buf_uv_paddr = 0;
 	u32 idx = 0;
 	u32 val;
 	int i;
 
 	amvdec_write_dos(core, HEVCD_MPP_ANC2AXI_TBL_CONF_ADDR, 0);
 
-	v4l2_m2m_for_each_dst_buf(sess->m2m_ctx, buf) {
-		struct vb2_buffer *vb = &buf->vb.vb2_buf;
-
-		idx = vb->index;
-
-		if (codec_hevc_use_fbc(sess->pixfmt_cap, is_10bit))
-			buf_y_paddr = comm->fbc_buffer_paddr[idx];
-		else
-			buf_y_paddr = vb2_dma_contig_plane_dma_addr(vb, 0);
+	for (i = 0; i < comm->num_bufs; ++i) {
+		idx = i;
+		buf_y_paddr = comm->buf_y_paddr[i];
 
 		if (codec_hevc_use_fbc(sess->pixfmt_cap, is_10bit)) {
 			val = buf_y_paddr | (idx << 8) | 1;
 			amvdec_write_dos(core, HEVCD_MPP_ANC2AXI_TBL_CMD_ADDR,
 					 val);
 		} else {
-			buf_uv_paddr = vb2_dma_contig_plane_dma_addr(vb, 1);
 			val = buf_y_paddr | ((idx * 2) << 8) | 1;
 			amvdec_write_dos(core, HEVCD_MPP_ANC2AXI_TBL_CMD_ADDR,
 					 val);
-			val = buf_uv_paddr | ((idx * 2 + 1) << 8) | 1;
+			val = comm->buf_uv_paddr[i] | ((idx * 2 + 1) << 8) | 1;
 			amvdec_write_dos(core, HEVCD_MPP_ANC2AXI_TBL_CMD_ADDR,
 					 val);
 		}
@@ -107,7 +97,7 @@ static void codec_hevc_setup_buffers_gxbb(struct amvdec_session *sess,
 		val = buf_y_paddr | ((idx * 2) << 8) | 1;
 
 	/* Fill the remaining unused slots with the last buffer's Y addr */
-	for (i = buf_num; i < MAX_REF_PIC_NUM; ++i)
+	for (i = comm->num_bufs; i < MAX_REF_PIC_NUM; ++i)
 		amvdec_write_dos(core, HEVCD_MPP_ANC2AXI_TBL_CMD_ADDR, val);
 
 	amvdec_write_dos(core, HEVCD_MPP_ANC2AXI_TBL_CONF_ADDR, 1);
@@ -121,37 +111,19 @@ static void codec_hevc_setup_buffers_gxl(struct amvdec_session *sess,
 					 int is_10bit)
 {
 	struct amvdec_core *core = sess->core;
-	struct v4l2_m2m_buffer *buf;
 	u32 pixfmt_cap = sess->pixfmt_cap;
-	const u32 revision = core->platform->revision;
 	int i;
 
 	amvdec_write_dos(core, HEVCD_MPP_ANC2AXI_TBL_CONF_ADDR,
 			 BIT(2) | BIT(1));
 
-	v4l2_m2m_for_each_dst_buf(sess->m2m_ctx, buf) {
-		struct vb2_buffer *vb = &buf->vb.vb2_buf;
-		dma_addr_t buf_y_paddr = 0;
-		dma_addr_t buf_uv_paddr = 0;
-		u32 idx = vb->index;
-
-		if (codec_hevc_use_downsample(pixfmt_cap, is_10bit)) {
-			if (codec_hevc_use_mmu(revision, pixfmt_cap, is_10bit))
-				buf_y_paddr = comm->mmu_header_paddr[idx];
-			else
-				buf_y_paddr = comm->fbc_buffer_paddr[idx];
-		} else {
-			buf_y_paddr = vb2_dma_contig_plane_dma_addr(vb, 0);
-		}
-
+	for (i = 0; i < comm->num_bufs; ++i) {
 		amvdec_write_dos(core, HEVCD_MPP_ANC2AXI_TBL_DATA,
-				 buf_y_paddr >> 5);
+				 comm->buf_y_paddr[i] >> 5);
 
-		if (!codec_hevc_use_fbc(pixfmt_cap, is_10bit)) {
-			buf_uv_paddr = vb2_dma_contig_plane_dma_addr(vb, 1);
+		if (!codec_hevc_use_fbc(pixfmt_cap, is_10bit))
 			amvdec_write_dos(core, HEVCD_MPP_ANC2AXI_TBL_DATA,
-					 buf_uv_paddr >> 5);
-		}
+					 comm->buf_uv_paddr[i] >> 5);
 	}
 
 	amvdec_write_dos(core, HEVCD_MPP_ANC2AXI_TBL_CONF_ADDR, 1);
@@ -172,6 +144,7 @@ void codec_hevc_free_mmu_headers(struct amvdec_session *sess,
 					  comm->mmu_header_vaddr[i],
 					  comm->mmu_header_paddr[i]);
 			comm->mmu_header_vaddr[i] = NULL;
+			comm->mmu_header_paddr[i] = 0;
 		}
 	}
 }
@@ -181,17 +154,18 @@ static int codec_hevc_alloc_mmu_headers(struct amvdec_session *sess,
 					struct codec_hevc_common *comm)
 {
 	struct device *dev = sess->core->dev;
-	struct v4l2_m2m_buffer *buf;
+	struct vb2_queue *cap_q =
+		v4l2_m2m_get_vq(sess->m2m_ctx,
+				V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
+	u32 num_bufs = vb2_get_num_buffers(cap_q);
+	u32 i;
 
-	v4l2_m2m_for_each_dst_buf(sess->m2m_ctx, buf) {
-		u32 idx = buf->vb.vb2_buf.index;
+	if (num_bufs > MAX_REF_PIC_NUM)
+		return -EINVAL;
+
+	for (i = 0; i < num_bufs; ++i) {
 		dma_addr_t paddr;
 		void *vaddr;
-
-		if (idx >= MAX_REF_PIC_NUM) {
-			codec_hevc_free_mmu_headers(sess, comm);
-			return -EINVAL;
-		}
 
 		vaddr = dma_alloc_coherent(dev, MMU_COMPRESS_HEADER_SIZE,
 					   &paddr, GFP_KERNEL);
@@ -200,8 +174,8 @@ static int codec_hevc_alloc_mmu_headers(struct amvdec_session *sess,
 			return -ENOMEM;
 		}
 
-		comm->mmu_header_vaddr[idx] = vaddr;
-		comm->mmu_header_paddr[idx] = paddr;
+		comm->mmu_header_vaddr[i] = vaddr;
+		comm->mmu_header_paddr[i] = paddr;
 	}
 
 	return 0;
@@ -219,6 +193,7 @@ void codec_hevc_free_fbc_buffers(struct amvdec_session *sess,
 					  comm->fbc_buffer_vaddr[i],
 					  comm->fbc_buffer_paddr[i]);
 			comm->fbc_buffer_vaddr[i] = NULL;
+			comm->fbc_buffer_paddr[i] = 0;
 		}
 	}
 	comm->fbc_buffer_size = 0;
@@ -228,7 +203,10 @@ void codec_hevc_free_fbc_buffers(struct amvdec_session *sess,
 				  comm->mmu_map_vaddr,
 				  comm->mmu_map_paddr);
 		comm->mmu_map_vaddr = NULL;
+		comm->mmu_map_paddr = 0;
 	}
+
+	comm->num_bufs = 0;
 
 	codec_hevc_free_mmu_headers(sess, comm);
 }
@@ -239,11 +217,18 @@ static int codec_hevc_alloc_fbc_buffers(struct amvdec_session *sess,
 					int is_10bit)
 {
 	struct device *dev = sess->core->dev;
-	struct v4l2_m2m_buffer *buf;
+	struct vb2_queue *cap_q =
+		v4l2_m2m_get_vq(sess->m2m_ctx,
+				V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
+	u32 num_bufs = vb2_get_num_buffers(cap_q);
 	u32 use_mmu;
 	u32 am21_size;
 	const u32 revision = sess->core->platform->revision;
+	u32 i;
 	int ret;
+
+	if (num_bufs > MAX_REF_PIC_NUM)
+		return -EINVAL;
 
 	use_mmu = codec_hevc_use_mmu(revision, sess->pixfmt_cap,
 				     is_10bit);
@@ -252,15 +237,9 @@ static int codec_hevc_alloc_fbc_buffers(struct amvdec_session *sess,
 				      is_10bit, use_mmu);
 	comm->fbc_buffer_size = am21_size;
 
-	v4l2_m2m_for_each_dst_buf(sess->m2m_ctx, buf) {
-		u32 idx = buf->vb.vb2_buf.index;
+	for (i = 0; i < num_bufs; ++i) {
 		dma_addr_t paddr;
 		void *vaddr;
-
-		if (idx >= MAX_REF_PIC_NUM) {
-			codec_hevc_free_fbc_buffers(sess, comm);
-			return -EINVAL;
-		}
 
 		vaddr = dma_alloc_coherent(dev, am21_size, &paddr,
 					   GFP_KERNEL);
@@ -269,8 +248,8 @@ static int codec_hevc_alloc_fbc_buffers(struct amvdec_session *sess,
 			return -ENOMEM;
 		}
 
-		comm->fbc_buffer_vaddr[idx] = vaddr;
-		comm->fbc_buffer_paddr[idx] = paddr;
+		comm->fbc_buffer_vaddr[i] = vaddr;
+		comm->fbc_buffer_paddr[i] = paddr;
 	}
 
 	if (use_mmu && codec_hevc_use_downsample(sess->pixfmt_cap, is_10bit)) {
@@ -284,20 +263,28 @@ static int codec_hevc_alloc_fbc_buffers(struct amvdec_session *sess,
 	return 0;
 }
 
-int codec_hevc_setup_buffers(struct amvdec_session *sess,
+int codec_hevc_alloc_buffers(struct amvdec_session *sess,
 			     struct codec_hevc_common *comm,
 			     int is_10bit)
 {
 	struct amvdec_core *core = sess->core;
 	struct device *dev = core->dev;
-	u32 use_mmu = codec_hevc_use_mmu(core->platform->revision,
-					 sess->pixfmt_cap, is_10bit);
-	u32 use_downsample = codec_hevc_use_downsample(sess->pixfmt_cap,
-						       is_10bit);
+	struct vb2_queue *cap_q =
+		v4l2_m2m_get_vq(sess->m2m_ctx,
+				V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
+	const u32 revision = core->platform->revision;
+	u32 pixfmt_cap = sess->pixfmt_cap;
+	u32 use_mmu = codec_hevc_use_mmu(revision, pixfmt_cap, is_10bit);
+	u32 use_downsample = codec_hevc_use_downsample(pixfmt_cap, is_10bit);
+	u32 num_bufs = vb2_get_num_buffers(cap_q);
+	u32 i;
 	int ret;
 
 	/* Free any previous allocations on mid-stream resume */
 	codec_hevc_free_fbc_buffers(sess, comm);
+
+	if (num_bufs > MAX_REF_PIC_NUM)
+		return -EINVAL;
 
 	if (use_mmu) {
 		u32 mmu_size = use_downsample ?
@@ -323,15 +310,75 @@ int codec_hevc_setup_buffers(struct amvdec_session *sess,
 
 	if (use_downsample) {
 		ret = codec_hevc_alloc_fbc_buffers(sess, comm, is_10bit);
-		if (ret)
+		if (ret) {
+			codec_hevc_free_fbc_buffers(sess, comm);
 			return ret;
+		}
 	}
 
-	if (core->platform->revision == VDEC_REVISION_GXBB)
+	for (i = 0; i < num_bufs; ++i) {
+		struct vb2_buffer *vb = vb2_get_buffer(cap_q, i);
+
+		if (!vb) {
+			codec_hevc_free_fbc_buffers(sess, comm);
+			return -EINVAL;
+		}
+
+		if (revision == VDEC_REVISION_GXBB) {
+			if (codec_hevc_use_fbc(pixfmt_cap, is_10bit))
+				comm->buf_y_paddr[i] =
+					comm->fbc_buffer_paddr[i];
+			else
+				comm->buf_y_paddr[i] =
+					vb2_dma_contig_plane_dma_addr(vb, 0);
+		} else {
+			if (use_downsample) {
+				if (use_mmu)
+					comm->buf_y_paddr[i] =
+						comm->mmu_header_paddr[i];
+				else
+					comm->buf_y_paddr[i] =
+						comm->fbc_buffer_paddr[i];
+			} else {
+				comm->buf_y_paddr[i] =
+					vb2_dma_contig_plane_dma_addr(vb, 0);
+			}
+		}
+
+		if (!codec_hevc_use_fbc(pixfmt_cap, is_10bit))
+			comm->buf_uv_paddr[i] =
+				vb2_dma_contig_plane_dma_addr(vb, 1);
+		else
+			comm->buf_uv_paddr[i] = 0;
+	}
+
+	comm->num_bufs = num_bufs;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(codec_hevc_alloc_buffers);
+
+void codec_hevc_program_buffers(struct amvdec_session *sess,
+				struct codec_hevc_common *comm,
+				int is_10bit)
+{
+	if (sess->core->platform->revision == VDEC_REVISION_GXBB)
 		codec_hevc_setup_buffers_gxbb(sess, comm, is_10bit);
 	else
 		codec_hevc_setup_buffers_gxl(sess, comm, is_10bit);
+}
+EXPORT_SYMBOL_GPL(codec_hevc_program_buffers);
 
+int codec_hevc_setup_buffers(struct amvdec_session *sess,
+			     struct codec_hevc_common *comm,
+			     int is_10bit)
+{
+	int ret;
+
+	ret = codec_hevc_alloc_buffers(sess, comm, is_10bit);
+	if (ret)
+		return ret;
+
+	codec_hevc_program_buffers(sess, comm, is_10bit);
 	return 0;
 }
 EXPORT_SYMBOL_GPL(codec_hevc_setup_buffers);

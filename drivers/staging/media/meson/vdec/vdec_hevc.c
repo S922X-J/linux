@@ -6,8 +6,12 @@
  * HEVC, VP9
  */
 
+#include <asm/barrier.h>
 #include <linux/firmware.h>
 #include <linux/clk.h>
+#include <linux/iopoll.h>
+#include <linux/lockdep.h>
+#include <linux/string.h>
 
 #include "vdec_1.h"
 #include "vdec_helpers.h"
@@ -23,16 +27,24 @@
 
 #define MC_SIZE	(4096 * 4)
 
-static int vdec_hevc_load_firmware(struct amvdec_session *sess,
+/*
+ * Reset HEVC decode pipeline blocks while preserving IMEM/LMEM and assist
+ * state across time-sliced multi-instance context switches.
+ */
+#define DOS_SW_RESET3_HEVC_CORE \
+	(BIT(3) | BIT(4) | BIT(8) | BIT(10) | BIT(11) | BIT(12) | \
+	 BIT(13) | BIT(14) | BIT(15) | BIT(17) | BIT(18) | BIT(19) | \
+	 BIT(24) | BIT(26))
+
+static int vdec_hevc_load_firmware(struct amvdec_core *core,
 				   const char *fwname)
 {
-	struct amvdec_core *core = sess->core;
 	struct device *dev = core->dev_dec;
 	const struct firmware *fw;
-	static void *mc_addr;
-	static dma_addr_t mc_addr_map;
+	void *mc_addr;
+	dma_addr_t mc_addr_map;
+	u32 val;
 	int ret;
-	u32 i = 100;
 
 	ret = request_firmware(&fw, fwname, dev);
 	if (ret < 0)  {
@@ -55,6 +67,8 @@ static int vdec_hevc_load_firmware(struct amvdec_session *sess,
 	}
 
 	memcpy(mc_addr, fw->data, MC_SIZE);
+	/* Ensure firmware image reaches coherent memory before IMEM DMA */
+	dma_wmb();
 
 	amvdec_write_dos(core, HEVC_MPSR, 0);
 	amvdec_write_dos(core, HEVC_CPSR, 0);
@@ -63,10 +77,8 @@ static int vdec_hevc_load_firmware(struct amvdec_session *sess,
 	amvdec_write_dos(core, HEVC_IMEM_DMA_COUNT, MC_SIZE / 4);
 	amvdec_write_dos(core, HEVC_IMEM_DMA_CTRL, (0x8000 | (7 << 16)));
 
-	while (i && (readl(core->dos_base + HEVC_IMEM_DMA_CTRL) & 0x8000))
-		i--;
-
-	if (i == 0) {
+	if (readl_poll_timeout(core->dos_base + HEVC_IMEM_DMA_CTRL,
+			       val, !(val & 0x8000), 10, 100000)) {
 		dev_err(dev, "Firmware load fail (DMA hang?)\n");
 		ret = -ENODEV;
 	}
@@ -110,18 +122,102 @@ static u32 vdec_hevc_vififo_level(struct amvdec_session *sess)
 	return readl_relaxed(sess->core->dos_base + HEVC_STREAM_LEVEL);
 }
 
-static void __vdec_hevc_stop(struct amvdec_session *sess)
+void vdec_hevc_reset_core(struct amvdec_core *core)
 {
-	struct amvdec_core *core = sess->core;
-	struct amvdec_codec_ops *codec_ops = sess->fmt_out->codec_ops;
+	amvdec_clear_dos_bits(core, HEVC_STREAM_CONTROL, BIT(0));
+	amvdec_write_dos(core, DOS_SW_RESET3, DOS_SW_RESET3_HEVC_CORE);
+	amvdec_write_dos(core, DOS_SW_RESET3, 0);
+	amvdec_read_dos(core, DOS_SW_RESET3);
+}
 
+void vdec_hevc_stop_amrisc(struct amvdec_core *core)
+{
+	u32 val;
+
+	amvdec_write_dos(core, HEVC_ASSIST_MBOX1_MASK, 0);
+	amvdec_write_dos(core, HEVC_MPSR, 0);
+	amvdec_write_dos(core, HEVC_CPSR, 0);
+
+	if (readl_poll_timeout(core->dos_base + HEVC_IMEM_DMA_CTRL,
+			       val, !(val & 0x8000), 10, 100000))
+		dev_warn(core->dev, "HEVC IMEM DMA stop timeout\n");
+
+	amvdec_write_dos(core, HEVC_SHIFT_STATUS, 0);
+
+	if (readl_poll_timeout(core->dos_base + HEVC_STREAM_CONTROL,
+			       val, !(val & BIT(1)), 10, 100000))
+		dev_warn(core->dev, "HEVC stream search stop timeout\n");
+
+	amvdec_clear_dos_bits(core, HEVC_STREAM_CONTROL, BIT(0));
+}
+
+void vdec_hevc_start_amrisc(struct amvdec_core *core)
+{
+	amvdec_write_dos(core, DOS_SW_RESET3, BIT(12) | BIT(11));
+	amvdec_write_dos(core, DOS_SW_RESET3, 0);
+	amvdec_read_dos(core, DOS_SW_RESET3);
+
+	amvdec_write_dos(core, HEVC_MPSR, 1);
+}
+
+static int vdec_hevc_power_on(struct amvdec_core *core)
+{
+	int ret;
+
+	if (core->platform->revision == VDEC_REVISION_G12A ||
+	    core->platform->revision == VDEC_REVISION_SM1) {
+		clk_set_rate(core->vdec_hevcf_clk, 666666666);
+		ret = clk_prepare_enable(core->vdec_hevcf_clk);
+		if (ret)
+			return ret;
+	}
+
+	clk_set_rate(core->vdec_hevc_clk, 666666666);
+	ret = clk_prepare_enable(core->vdec_hevc_clk);
+	if (ret) {
+		if (core->platform->revision == VDEC_REVISION_G12A ||
+		    core->platform->revision == VDEC_REVISION_SM1)
+			clk_disable_unprepare(core->vdec_hevcf_clk);
+		return ret;
+	}
+
+	if (core->platform->revision == VDEC_REVISION_SM1)
+		regmap_update_bits(core->regmap_ao, AO_RTI_GEN_PWR_SLEEP0,
+				   GEN_PWR_VDEC_HEVC_SM1, 0);
+	else
+		regmap_update_bits(core->regmap_ao, AO_RTI_GEN_PWR_SLEEP0,
+				   GEN_PWR_VDEC_HEVC, 0);
+	usleep_range(10, 20);
+
+	/* Reset VDEC_HEVC */
+	amvdec_write_dos(core, DOS_SW_RESET3, 0xffffffff);
+	amvdec_write_dos(core, DOS_SW_RESET3, 0x00000000);
+
+	amvdec_write_dos(core, DOS_GCLK_EN3, 0xffffffff);
+
+	/* VDEC_HEVC Memories */
+	amvdec_write_dos(core, DOS_MEM_PD_HEVC, 0x00000000);
+
+	/* Remove VDEC_HEVC Isolation */
+	if (core->platform->revision == VDEC_REVISION_SM1)
+		regmap_update_bits(core->regmap_ao, AO_RTI_GEN_PWR_ISO0,
+				   GEN_PWR_VDEC_HEVC_SM1, 0);
+	else
+		regmap_update_bits(core->regmap_ao, AO_RTI_GEN_PWR_ISO0,
+				   0xc00, 0);
+
+	amvdec_write_dos(core, DOS_SW_RESET3, 0xffffffff);
+	amvdec_write_dos(core, DOS_SW_RESET3, 0x00000000);
+
+	return 0;
+}
+
+static void vdec_hevc_power_off(struct amvdec_core *core)
+{
 	/* Disable interrupt */
 	amvdec_write_dos(core, HEVC_ASSIST_MBOX1_MASK, 0);
 	/* Disable firmware processor */
 	amvdec_write_dos(core, HEVC_MPSR, 0);
-
-	if (sess->priv)
-		codec_ops->stop(sess);
 
 	/* Enable VDEC_HEVC Isolation */
 	if (core->platform->revision == VDEC_REVISION_SM1)
@@ -142,68 +238,119 @@ static void __vdec_hevc_stop(struct amvdec_session *sess)
 	else
 		regmap_update_bits(core->regmap_ao, AO_RTI_GEN_PWR_SLEEP0,
 				   GEN_PWR_VDEC_HEVC, GEN_PWR_VDEC_HEVC);
-}
-
-static int vdec_hevc_stop(struct amvdec_session *sess)
-{
-	struct amvdec_core *core = sess->core;
-
-	__vdec_hevc_stop(sess);
 
 	clk_disable_unprepare(core->vdec_hevc_clk);
 	if (core->platform->revision == VDEC_REVISION_G12A ||
 	    core->platform->revision == VDEC_REVISION_SM1)
 		clk_disable_unprepare(core->vdec_hevcf_clk);
+}
+
+int vdec_hevc_multi_start(struct amvdec_session *sess)
+{
+	struct amvdec_core *core = sess->core;
+	struct amvdec_codec_ops *codec_ops = sess->fmt_out->codec_ops;
+	const char *fwname = sess->fmt_out->firmware_path;
+	bool powered_here = false;
+	int ret;
+
+	lockdep_assert_held(&core->hevc_power_lock);
+
+	if (core->hevc_power_refcnt == 0) {
+		ret = clk_prepare_enable(core->dos_clk);
+		if (ret)
+			return ret;
+
+		ret = vdec_hevc_power_on(core);
+		if (ret) {
+			clk_disable_unprepare(core->dos_clk);
+			return ret;
+		}
+
+		ret = vdec_hevc_load_firmware(core, fwname);
+		if (ret) {
+			vdec_hevc_power_off(core);
+			clk_disable_unprepare(core->dos_clk);
+			return ret;
+		}
+
+		core->loaded_hevc_fw = fwname;
+		powered_here = true;
+	} else if (!core->loaded_hevc_fw ||
+		   strcmp(core->loaded_hevc_fw, fwname)) {
+		dev_err(core->dev,
+			"HEVC firmware mismatch (%s loaded, %s requested)\n",
+			core->loaded_hevc_fw ? core->loaded_hevc_fw : "none",
+			fwname);
+		return -EBUSY;
+	}
+
+	ret = codec_ops->start(sess);
+	if (ret) {
+		if (powered_here) {
+			core->loaded_hevc_fw = NULL;
+			vdec_hevc_power_off(core);
+			clk_disable_unprepare(core->dos_clk);
+		}
+		return ret;
+	}
+
+	core->hevc_power_refcnt++;
+	return 0;
+}
+
+void vdec_hevc_multi_stop(struct amvdec_session *sess)
+{
+	struct amvdec_core *core = sess->core;
+	struct amvdec_codec_ops *codec_ops = sess->fmt_out->codec_ops;
+
+	lockdep_assert_held(&core->hevc_power_lock);
+
+	if (sess->priv)
+		codec_ops->stop(sess);
+
+	if (WARN_ON(!core->hevc_power_refcnt))
+		return;
+
+	core->hevc_power_refcnt--;
+	if (core->hevc_power_refcnt == 0) {
+		core->loaded_hevc_fw = NULL;
+		vdec_hevc_stop_amrisc(core);
+		vdec_hevc_power_off(core);
+		clk_disable_unprepare(core->dos_clk);
+	}
+}
+
+static int vdec_hevc_stop(struct amvdec_session *sess)
+{
+	struct amvdec_core *core = sess->core;
+	struct amvdec_codec_ops *codec_ops = sess->fmt_out->codec_ops;
+
+	/* Disable interrupt */
+	amvdec_write_dos(core, HEVC_ASSIST_MBOX1_MASK, 0);
+	/* Disable firmware processor */
+	amvdec_write_dos(core, HEVC_MPSR, 0);
+
+	if (sess->priv)
+		codec_ops->stop(sess);
+
+	vdec_hevc_power_off(core);
 
 	return 0;
 }
 
-static int __vdec_hevc_start(struct amvdec_session *sess)
+static int vdec_hevc_start(struct amvdec_session *sess)
 {
-	int ret;
 	struct amvdec_core *core = sess->core;
 	struct amvdec_codec_ops *codec_ops = sess->fmt_out->codec_ops;
+	int ret;
 
-	clk_set_rate(core->vdec_hevc_clk, 666666666);
-	ret = clk_prepare_enable(core->vdec_hevc_clk);
-	if (ret) {
-		if (core->platform->revision == VDEC_REVISION_G12A ||
-		    core->platform->revision == VDEC_REVISION_SM1)
-			clk_disable_unprepare(core->vdec_hevcf_clk);
+	ret = vdec_hevc_power_on(core);
+	if (ret)
 		return ret;
-	}
-
-	if (core->platform->revision == VDEC_REVISION_SM1)
-		regmap_update_bits(core->regmap_ao, AO_RTI_GEN_PWR_SLEEP0,
-				   GEN_PWR_VDEC_HEVC_SM1, 0);
-	else
-		regmap_update_bits(core->regmap_ao, AO_RTI_GEN_PWR_SLEEP0,
-				   GEN_PWR_VDEC_HEVC, 0);
-	usleep_range(10, 20);
-
-	/* Reset VDEC_HEVC*/
-	amvdec_write_dos(core, DOS_SW_RESET3, 0xffffffff);
-	amvdec_write_dos(core, DOS_SW_RESET3, 0x00000000);
-
-	amvdec_write_dos(core, DOS_GCLK_EN3, 0xffffffff);
-
-	/* VDEC_HEVC Memories */
-	amvdec_write_dos(core, DOS_MEM_PD_HEVC, 0x00000000);
-
-	/* Remove VDEC_HEVC Isolation */
-	if (core->platform->revision == VDEC_REVISION_SM1)
-		regmap_update_bits(core->regmap_ao, AO_RTI_GEN_PWR_ISO0,
-				   GEN_PWR_VDEC_HEVC_SM1, 0);
-	else
-		regmap_update_bits(core->regmap_ao, AO_RTI_GEN_PWR_ISO0,
-				   0xc00, 0);
-
-	amvdec_write_dos(core, DOS_SW_RESET3, 0xffffffff);
-	amvdec_write_dos(core, DOS_SW_RESET3, 0x00000000);
 
 	vdec_hevc_stbuf_init(sess);
 
-	ret = vdec_hevc_load_firmware(sess, sess->fmt_out->firmware_path);
+	ret = vdec_hevc_load_firmware(core, sess->fmt_out->firmware_path);
 	if (ret)
 		goto stop;
 
@@ -211,41 +358,15 @@ static int __vdec_hevc_start(struct amvdec_session *sess)
 	if (ret)
 		goto stop;
 
-	amvdec_write_dos(core, DOS_SW_RESET3, BIT(12) | BIT(11));
-	amvdec_write_dos(core, DOS_SW_RESET3, 0);
-	amvdec_read_dos(core, DOS_SW_RESET3);
-
-	amvdec_write_dos(core, HEVC_MPSR, 1);
+	vdec_hevc_start_amrisc(core);
 	/* Let the firmware settle */
 	usleep_range(10, 20);
 
 	return 0;
 
 stop:
-	__vdec_hevc_stop(sess);
-	clk_disable_unprepare(core->vdec_hevc_clk);
+	vdec_hevc_stop(sess);
 	return ret;
-}
-
-static int vdec_hevc_start(struct amvdec_session *sess)
-{
-	struct amvdec_core *core = sess->core;
-	int ret;
-
-	if (core->platform->revision == VDEC_REVISION_G12A ||
-	    core->platform->revision == VDEC_REVISION_SM1) {
-		clk_set_rate(core->vdec_hevcf_clk, 666666666);
-		ret = clk_prepare_enable(core->vdec_hevcf_clk);
-		if (ret)
-			return ret;
-
-		ret = __vdec_hevc_start(sess);
-		if (ret)
-			clk_disable_unprepare(core->vdec_hevcf_clk);
-		return ret;
-	}
-
-	return __vdec_hevc_start(sess);
 }
 
 struct amvdec_ops vdec_hevc_ops = {

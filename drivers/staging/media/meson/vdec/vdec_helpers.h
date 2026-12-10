@@ -50,6 +50,11 @@ void amvdec_dst_buf_done(struct amvdec_session *sess,
 void amvdec_dst_buf_done_offset(struct amvdec_session *sess,
 				struct vb2_v4l2_buffer *vbuf,
 				u32 offset, u32 field, u32 type, bool allow_drop);
+void amvdec_dst_buf_done_ts(struct amvdec_session *sess,
+			    struct vb2_v4l2_buffer *vbuf,
+			    u32 field, u32 type, u64 timestamp,
+			    struct v4l2_timecode timecode, u32 flags);
+void amvdec_queue_eos_event(struct amvdec_session *sess);
 
 /**
  * amvdec_add_ts() - Add a timestamp to the list

@@ -291,6 +291,24 @@ unlock:
 }
 EXPORT_SYMBOL_GPL(amvdec_remove_ts);
 
+void amvdec_queue_eos_event(struct amvdec_session *sess)
+{
+	const struct v4l2_event ev = { .type = V4L2_EVENT_EOS };
+	unsigned long flags;
+	bool send = false;
+
+	spin_lock_irqsave(&sess->ts_spinlock, flags);
+	if (!sess->eos_sent) {
+		WRITE_ONCE(sess->eos_sent, true);
+		send = true;
+	}
+	spin_unlock_irqrestore(&sess->ts_spinlock, flags);
+
+	if (send)
+		v4l2_event_queue_fh(&sess->fh, &ev);
+}
+EXPORT_SYMBOL_GPL(amvdec_queue_eos_event);
+
 static void dst_buf_done(struct amvdec_session *sess,
 			 struct vb2_v4l2_buffer *vbuf,
 			 u32 field, u32 type, u64 timestamp,
@@ -333,30 +351,43 @@ static void dst_buf_done(struct amvdec_session *sess,
 				       V4L2_BUF_FLAG_BFRAME);
 	}
 
-	if (sess->should_stop &&
-	    atomic_read(&sess->esparser_queued_bufs) <= 1) {
-		const struct v4l2_event ev = { .type = V4L2_EVENT_EOS };
-
+	if ((!sess->multi_instance && READ_ONCE(sess->should_stop) &&
+	     atomic_read(&sess->esparser_queued_bufs) <= 1) ||
+	    (sess->multi_instance && READ_ONCE(sess->should_stop) &&
+	     (flags & V4L2_BUF_FLAG_LAST))) {
 		dev_dbg(dev, "Signaling EOS, sequence_cap = %u\n",
 			sess->sequence_cap - 1);
-		v4l2_event_queue_fh(&sess->fh, &ev);
+		amvdec_queue_eos_event(sess);
 		vbuf->flags |= V4L2_BUF_FLAG_LAST;
-	} else if (sess->status == STATUS_NEEDS_RESUME) {
+	} else if (READ_ONCE(sess->status) == STATUS_NEEDS_RESUME) {
 		/* Mark LAST for drained show frames during a source change */
 		vbuf->flags |= V4L2_BUF_FLAG_LAST;
 		sess->sequence_cap = 0;
-	} else if (sess->should_stop)
+	} else if (READ_ONCE(sess->should_stop) && !sess->multi_instance) {
 		dev_dbg(dev, "should_stop, %u bufs remain\n",
 			atomic_read(&sess->esparser_queued_bufs));
+	}
 
 	dev_dbg(dev, "Buffer %u done, ts = %llu, flags = %08X\n",
 		vbuf->vb2_buf.index, timestamp, flags);
 	vbuf->field = field;
 	v4l2_m2m_buf_done(vbuf, VB2_BUF_STATE_DONE);
 
-	/* Buffer done probably means the vififo got freed */
-	schedule_work(&sess->esparser_queue_work);
+	/* Buffer done may free a CAPTURE slot or VIFIFO space */
+	if (sess->multi_instance)
+		schedule_work(&sess->core->sched_work);
+	else
+		schedule_work(&sess->esparser_queue_work);
 }
+
+void amvdec_dst_buf_done_ts(struct amvdec_session *sess,
+			    struct vb2_v4l2_buffer *vbuf,
+			    u32 field, u32 type, u64 timestamp,
+			    struct v4l2_timecode timecode, u32 flags)
+{
+	dst_buf_done(sess, vbuf, field, type, timestamp, timecode, flags);
+}
+EXPORT_SYMBOL_GPL(amvdec_dst_buf_done_ts);
 
 void amvdec_dst_buf_done(struct amvdec_session *sess,
 			 struct vb2_v4l2_buffer *vbuf, u32 field, u32 type)
@@ -528,7 +559,7 @@ void amvdec_src_change_crop(struct amvdec_session *sess, u32 width,
 	sess->bitdepth = bitdepth;
 	if (!amvdec_pixfmt_matches_bitdepth(sess->pixfmt_cap, bitdepth))
 		sess->pixfmt_cap = sess->fmt_out->pixfmts_cap[0];
-	sess->status = STATUS_NEEDS_RESUME;
+	WRITE_ONCE(sess->status, STATUS_NEEDS_RESUME);
 
 	dev_dbg(sess->core->dev, "Res. changed (%ux%u), DPB %u, bitdepth %u\n",
 		width, height, dpb_size, bitdepth);

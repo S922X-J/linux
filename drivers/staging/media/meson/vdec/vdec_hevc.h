@@ -10,4 +10,10 @@
 
 extern struct amvdec_ops vdec_hevc_ops;
 
+int vdec_hevc_multi_start(struct amvdec_session *sess);
+void vdec_hevc_multi_stop(struct amvdec_session *sess);
+void vdec_hevc_reset_core(struct amvdec_core *core);
+void vdec_hevc_stop_amrisc(struct amvdec_core *core);
+void vdec_hevc_start_amrisc(struct amvdec_core *core);
+
 #endif
