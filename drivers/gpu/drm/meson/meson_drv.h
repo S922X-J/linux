@@ -100,6 +100,7 @@ struct meson_drm {
 		bool vd1_enabled;
 		bool vd1_commit;
 		bool vd1_afbc;
+		bool vd1_interlace;
 		unsigned int vd1_planes;
 		uint32_t vd1_if0_gen_reg;
 		uint32_t vd1_if0_luma_x0;
@@ -163,6 +164,7 @@ struct meson_drm {
 
 		bool vd2_enabled;
 		bool vd2_commit;
+		bool vd2_afbc;
 		unsigned int vd2_planes;
 		u32 vd2_width;
 		u32 vd2_height;
@@ -184,6 +186,21 @@ struct meson_drm {
 		u32 vd2_height0;
 		u32 vd2_height1;
 		u32 vd2_height2;
+		u32 vd2_afbc_mode;
+		u32 vd2_afbc_en;
+		u32 vd2_afbc_head_addr;
+		u32 vd2_afbc_body_addr;
+		u32 vd2_afbc_conv_ctrl;
+		u32 vd2_afbc_dec_def_color;
+		u32 vd2_afbc_vd_cfmt_ctrl;
+		u32 vd2_afbc_vd_cfmt_w;
+		u32 vd2_afbc_vd_cfmt_h;
+		u32 vd2_afbc_mif_hor_scope;
+		u32 vd2_afbc_mif_ver_scope;
+		u32 vd2_afbc_size_out;
+		u32 vd2_afbc_pixel_hor_scope;
+		u32 vd2_afbc_pixel_ver_scope;
+		u32 vd2_afbc_size_in;
 	} viu;
 
 	struct {

@@ -127,6 +127,7 @@
 #define AFBC_OUT_VERT_END(value)	FIELD_PREP(GENMASK(12, 0), value)
 
 /* AFBC_VD_CFMT_CTRL */
+#define AFBC_CVFMT_PHASE0_ALWAYS_EN	BIT(28)
 #define AFBC_HORZ_RPT_PIXEL0		BIT(23)
 #define AFBC_HORZ_Y_C_RATIO(value)	FIELD_PREP(GENMASK(22, 21), value)
 #define AFBC_HORZ_FMT_EN		BIT(20)
@@ -311,8 +312,8 @@ static void meson_overlay_setup_scaler_params(struct meson_drm *priv,
 	temp = vd_start_lines + (temp_height * ratio_y >> 18);
 	vd_end_lines = (temp <= (h_in - 1)) ? temp : (h_in - 1);
 
-	vd_start_lines += crop_left;
-	vd_end_lines += crop_left;
+	vd_start_lines += crop_top;
+	vd_end_lines += crop_top;
 
 	/*
 	 * TOFIX: Input frames are handled and scaled like progressive frames,
@@ -370,8 +371,8 @@ static void meson_overlay_setup_scaler_params(struct meson_drm *priv,
 	hsc_endp = min_t(int, end, min_t(int, crtc_width - 1,
 					 video_left + video_width - 1));
 
-	hd_start_lines += crop_top;
-	hd_end_lines += crop_top;
+	hd_start_lines += crop_left;
+	hd_end_lines += crop_left;
 
 	DRM_DEBUG("hsc startp %d endp %d start_lines %d end_lines %d\n",
 		 hsc_startp, hsc_endp, hd_start_lines, hd_end_lines);
@@ -412,7 +413,7 @@ static void meson_overlay_setup_scaler_params(struct meson_drm *priv,
 				AFBC_MIF_BLK_END_H((afbc_right / 32) - 1);
 
 	priv->viu.vd1_afbc_mif_ver_scope = AFBC_MIF_BLK_BGN_V(afbc_top / 4) |
-				AFBC_MIF_BLK_END_H((afbc_bottom / 4) - 1);
+				AFBC_MIF_BLK_END_V((afbc_bottom / 4) - 1);
 
 	priv->viu.vd1_afbc_size_out =
 			AFBC_HSIZE_OUT(afbc_right - afbc_left) |
@@ -470,6 +471,86 @@ static void meson_overlay_setup_scaler_params(struct meson_drm *priv,
 	priv->viu.vpp_vsc_start_phase_step = ratio_y << 6;
 }
 
+static bool meson_fb_is_amlogic_fbc(const struct drm_framebuffer *fb)
+{
+	return (fb->modifier & DRM_FORMAT_MOD_AMLOGIC_FBC(0, 0)) ==
+		DRM_FORMAT_MOD_AMLOGIC_FBC(0, 0);
+}
+
+static void meson_overlay_setup_afbc_mode(const struct drm_framebuffer *fb,
+					  u32 *mode, u32 *en, u32 *conv_ctrl,
+					  u32 *dec_def_color,
+					  u32 *vd_cfmt_ctrl)
+{
+	u32 afbc_mode = AFBC_MIF_URGENT(3) |
+			AFBC_HOLD_LINE_NUM(8) |
+			AFBC_BURST_LEN(2);
+	u32 def_color = AFBC_DEF_COLOR_Y(1023);
+
+	if (fb->modifier &
+	    DRM_FORMAT_MOD_AMLOGIC_FBC(0, AMLOGIC_FBC_OPTION_MEM_SAVING))
+		afbc_mode |= AFBC_BLK_MEM_MODE;
+
+	if ((fb->modifier & __fourcc_mod_amlogic_layout_mask) ==
+			AMLOGIC_FBC_LAYOUT_SCATTER)
+		afbc_mode |= AFBC_SCATTER_MODE;
+
+	switch (fb->format->format) {
+	/* AFBC Only formats */
+	case DRM_FORMAT_YUV420_10BIT:
+		afbc_mode |= AFBC_COMPBITS_YUV(AFBC_COMPBITS_10BIT);
+		def_color |= AFBC_DEF_COLOR_U(512) | AFBC_DEF_COLOR_V(512);
+		break;
+	case DRM_FORMAT_YUV420_8BIT:
+		def_color |= AFBC_DEF_COLOR_U(128) | AFBC_DEF_COLOR_V(128);
+		break;
+	}
+
+	*mode = afbc_mode;
+	*en = 0x1600 | AFBC_DEC_ENABLE;
+	*conv_ctrl = AFBC_CONV_LBUF_LEN(256);
+	*dec_def_color = def_color;
+	/* 420: horizontal / 2, vertical / 4 */
+	*vd_cfmt_ctrl = AFBC_CVFMT_PHASE0_ALWAYS_EN |
+			AFBC_HORZ_Y_C_RATIO(1) |
+			AFBC_HORZ_FMT_EN |
+			AFBC_VERT_RPT_LINE0 |
+			AFBC_VERT_INITIAL_PHASE(12) |
+			AFBC_VERT_PHASE_STEP(8) |
+			AFBC_VERT_FMT_EN;
+}
+
+static void meson_overlay_setup_afbc_addrs(u32 mode, u32 addr0,
+					   u32 stride0, u32 height0,
+					   u32 *head_addr, u32 *body_addr)
+{
+	if (mode & AFBC_SCATTER_MODE) {
+		/*
+		 * In Scatter mode, the header contains the physical
+		 * body content layout, thus the body content size
+		 * isn't needed.
+		 */
+		*head_addr = addr0 >> 4;
+		*body_addr = 0;
+	} else {
+		/* Default mode is 4k per superblock */
+		unsigned long block_size = 4096;
+		unsigned long body_size;
+
+		/* 8bit mem saving mode is 3072bytes per superblock */
+		if (mode & AFBC_BLK_MEM_MODE)
+			block_size = 3072;
+
+		body_size = (ALIGN(stride0, 64) / 64) *
+			    (ALIGN(height0, 32) / 32) *
+			    block_size;
+
+		*body_addr = addr0 >> 4;
+		/* Header is after body content */
+		*head_addr = (addr0 + body_size) >> 4;
+	}
+}
+
 static void meson_overlay_atomic_update(struct drm_plane *plane,
 					struct drm_atomic_commit *state)
 {
@@ -488,52 +569,17 @@ static void meson_overlay_atomic_update(struct drm_plane *plane,
 
 	spin_lock_irqsave(&priv->drm->event_lock, flags);
 
-	if ((fb->modifier & DRM_FORMAT_MOD_AMLOGIC_FBC(0, 0)) ==
-			    DRM_FORMAT_MOD_AMLOGIC_FBC(0, 0)) {
+	priv->viu.vd1_interlace = interlace_mode;
+
+	if (meson_fb_is_amlogic_fbc(fb)) {
 		priv->viu.vd1_afbc = true;
 
-		priv->viu.vd1_afbc_mode = AFBC_MIF_URGENT(3) |
-					  AFBC_HOLD_LINE_NUM(8) |
-					  AFBC_BURST_LEN(2);
-
-		if (fb->modifier & DRM_FORMAT_MOD_AMLOGIC_FBC(0,
-						AMLOGIC_FBC_OPTION_MEM_SAVING))
-			priv->viu.vd1_afbc_mode |= AFBC_BLK_MEM_MODE;
-
-		if ((fb->modifier & __fourcc_mod_amlogic_layout_mask) ==
-				AMLOGIC_FBC_LAYOUT_SCATTER)
-			priv->viu.vd1_afbc_mode |= AFBC_SCATTER_MODE;
-
-		priv->viu.vd1_afbc_en = 0x1600 | AFBC_DEC_ENABLE;
-
-		priv->viu.vd1_afbc_conv_ctrl = AFBC_CONV_LBUF_LEN(256);
-
-		priv->viu.vd1_afbc_dec_def_color = AFBC_DEF_COLOR_Y(1023);
-
-		/* 420: horizontal / 2, vertical / 4 */
-		priv->viu.vd1_afbc_vd_cfmt_ctrl = AFBC_HORZ_RPT_PIXEL0 |
-						  AFBC_HORZ_Y_C_RATIO(1) |
-						  AFBC_HORZ_FMT_EN |
-						  AFBC_VERT_RPT_LINE0 |
-						  AFBC_VERT_INITIAL_PHASE(12) |
-						  AFBC_VERT_PHASE_STEP(8) |
-						  AFBC_VERT_FMT_EN;
-
-		switch (fb->format->format) {
-		/* AFBC Only formats */
-		case DRM_FORMAT_YUV420_10BIT:
-			priv->viu.vd1_afbc_mode |=
-				AFBC_COMPBITS_YUV(AFBC_COMPBITS_10BIT);
-			priv->viu.vd1_afbc_dec_def_color |=
-					AFBC_DEF_COLOR_U(512) |
-					AFBC_DEF_COLOR_V(512);
-			break;
-		case DRM_FORMAT_YUV420_8BIT:
-			priv->viu.vd1_afbc_dec_def_color |=
-					AFBC_DEF_COLOR_U(128) |
-					AFBC_DEF_COLOR_V(128);
-			break;
-		}
+		meson_overlay_setup_afbc_mode(fb,
+					      &priv->viu.vd1_afbc_mode,
+					      &priv->viu.vd1_afbc_en,
+					      &priv->viu.vd1_afbc_conv_ctrl,
+					      &priv->viu.vd1_afbc_dec_def_color,
+					      &priv->viu.vd1_afbc_vd_cfmt_ctrl);
 
 		priv->viu.vd1_if0_gen_reg = 0;
 		priv->viu.vd1_if0_canvas0 = 0;
@@ -688,34 +734,13 @@ static void meson_overlay_atomic_update(struct drm_plane *plane,
 			 priv->viu.vd1_height0);
 	}
 
-	if (priv->viu.vd1_afbc) {
-		if (priv->viu.vd1_afbc_mode & AFBC_SCATTER_MODE) {
-			/*
-			 * In Scatter mode, the header contains the physical
-			 * body content layout, thus the body content
-			 * size isn't needed.
-			 */
-			priv->viu.vd1_afbc_head_addr = priv->viu.vd1_addr0 >> 4;
-			priv->viu.vd1_afbc_body_addr = 0;
-		} else {
-			/* Default mode is 4k per superblock */
-			unsigned long block_size = 4096;
-			unsigned long body_size;
-
-			/* 8bit mem saving mode is 3072bytes per superblock */
-			if (priv->viu.vd1_afbc_mode & AFBC_BLK_MEM_MODE)
-				block_size = 3072;
-
-			body_size = (ALIGN(priv->viu.vd1_stride0, 64) / 64) *
-				    (ALIGN(priv->viu.vd1_height0, 32) / 32) *
-				    block_size;
-
-			priv->viu.vd1_afbc_body_addr = priv->viu.vd1_addr0 >> 4;
-			/* Header is after body content */
-			priv->viu.vd1_afbc_head_addr = (priv->viu.vd1_addr0 +
-							body_size) >> 4;
-		}
-	}
+	if (priv->viu.vd1_afbc)
+		meson_overlay_setup_afbc_addrs(priv->viu.vd1_afbc_mode,
+					       priv->viu.vd1_addr0,
+					       priv->viu.vd1_stride0,
+					       priv->viu.vd1_height0,
+					       &priv->viu.vd1_afbc_head_addr,
+					       &priv->viu.vd1_afbc_body_addr);
 
 	priv->viu.vd1_enabled = true;
 
@@ -729,23 +754,32 @@ static void meson_overlay_atomic_disable(struct drm_plane *plane,
 {
 	struct meson_overlay *meson_overlay = to_meson_overlay(plane);
 	struct meson_drm *priv = meson_overlay->priv;
+	unsigned long flags;
 
 	DRM_DEBUG_DRIVER("\n");
 
+	spin_lock_irqsave(&priv->drm->event_lock, flags);
 	priv->viu.vd1_enabled = false;
+	priv->viu.vd1_commit = false;
+	priv->viu.vd1_afbc = false;
+	spin_unlock_irqrestore(&priv->drm->event_lock, flags);
 
 	/* Disable VD1 */
+	writel_relaxed(0, priv->io_base + _REG(AFBC_ENABLE));
 	if (meson_vpu_is_compatible(priv, VPU_COMPATIBLE_G12A)) {
 		writel_relaxed(0, priv->io_base + _REG(VD1_BLEND_SRC_CTRL));
 		writel_relaxed(0, priv->io_base + _REG(VD1_IF0_GEN_REG + 0x17b0));
+		writel_relaxed(0, priv->io_base + _REG(VD1_AFBCD0_MISC_CTRL));
 		if (!priv->has_vd2_canvas) {
 			writel_relaxed(0, priv->io_base + _REG(VD2_BLEND_SRC_CTRL));
 			writel_relaxed(0, priv->io_base + _REG(VD2_IF0_GEN_REG + 0x17b0));
 		}
-	} else
+	} else {
 		writel_bits_relaxed(VPP_VD1_POSTBLEND | VPP_VD1_PREBLEND, 0,
 				    priv->io_base + _REG(VPP_MISC));
-
+		writel_bits_relaxed(VIU_CTRL0_AFBC_TO_VD1, 0,
+				    priv->io_base + _REG(VIU_MISC_CTRL0));
+	}
 }
 
 static const struct drm_plane_helper_funcs meson_overlay_helper_funcs = {
@@ -879,12 +913,15 @@ static void meson_vd2_atomic_disable(struct drm_plane *plane,
 	spin_lock_irqsave(&priv->drm->event_lock, flags);
 	priv->viu.vd2_enabled = false;
 	priv->viu.vd2_commit = false;
+	priv->viu.vd2_afbc = false;
 	priv->viu.vd2_width = 0;
 	priv->viu.vd2_height = 0;
 	spin_unlock_irqrestore(&priv->drm->event_lock, flags);
 
 	writel_relaxed(0, priv->io_base + _REG(VD2_BLEND_SRC_CTRL));
 	writel_relaxed(0, priv->io_base + _REG(VD2_IF0_GEN_REG + 0x17b0));
+	writel_relaxed(0, priv->io_base + _REG(VD2_AFBC_ENABLE));
+	writel_relaxed(0, priv->io_base + _REG(VD2_AFBCD1_MISC_CTRL));
 }
 
 static int meson_vd2_atomic_check(struct drm_plane *plane,
@@ -953,7 +990,7 @@ static void meson_vd2_atomic_update(struct drm_plane *plane,
 	struct meson_drm *priv = meson_overlay->priv;
 	struct drm_gem_dma_object *gem;
 	unsigned long flags;
-	u32 src_x, src_y, src_w, src_h, ch_x, ch_y, ch_w, ch_h;
+	u32 src_x, src_y, src_w, src_h;
 
 	if (!new_state->visible || !fb) {
 		meson_vd2_atomic_disable(plane, state);
@@ -973,96 +1010,173 @@ static void meson_vd2_atomic_update(struct drm_plane *plane,
 
 	priv->viu.vd2_width = src_w;
 	priv->viu.vd2_height = src_h;
-	priv->viu.vd2_if0_gen_reg = VD_URGENT_CHROMA |
-				    VD_URGENT_LUMA |
-				    VD_HOLD_LINES(9) |
-				    VD_CHRO_RPT_LASTL_CTRL |
-				    VD_ENABLE;
-	priv->viu.vd2_if0_gen_reg2 = 0;
-	priv->viu.viu_vd2_fmt_ctrl = 0;
 
-	switch (fb->format->format) {
-	case DRM_FORMAT_YUYV:
-		priv->viu.vd2_if0_gen_reg |= VD_BYTES_PER_PIXEL(1);
-		priv->viu.vd2_if0_canvas0 =
-			CANVAS_ADDR2(priv->canvas_id_vd2_0) |
-			CANVAS_ADDR1(priv->canvas_id_vd2_0) |
-			CANVAS_ADDR0(priv->canvas_id_vd2_0);
-		priv->viu.viu_vd2_fmt_ctrl = VD_HORZ_Y_C_RATIO(1) |
-					     VD_HORZ_FMT_EN |
-					     VD_VERT_RPT_LINE0 |
-					     VD_VERT_INITIAL_PHASE(12) |
-					     VD_VERT_PHASE_STEP(16) |
-					     VD_VERT_FMT_EN;
-		break;
-	case DRM_FORMAT_NV12:
-	case DRM_FORMAT_NV21:
-		priv->viu.vd2_if0_gen_reg |= VD_SEPARATE_EN;
-		priv->viu.vd2_if0_canvas0 =
-			CANVAS_ADDR2(priv->canvas_id_vd2_1) |
-			CANVAS_ADDR1(priv->canvas_id_vd2_1) |
-			CANVAS_ADDR0(priv->canvas_id_vd2_0);
-		priv->viu.vd2_if0_gen_reg2 =
-			(fb->format->format == DRM_FORMAT_NV12) ?
-			VD_COLOR_MAP(1) : VD_COLOR_MAP(2);
-		priv->viu.viu_vd2_fmt_ctrl = VD_HORZ_Y_C_RATIO(1) |
-					     VD_HORZ_FMT_EN |
-					     VD_VERT_RPT_LINE0 |
-					     VD_VERT_INITIAL_PHASE(12) |
-					     VD_VERT_PHASE_STEP(8) |
-					     VD_VERT_FMT_EN;
-		break;
-	case DRM_FORMAT_YUV420:
-	case DRM_FORMAT_YUV422:
-		priv->viu.vd2_if0_gen_reg |= VD_SEPARATE_EN;
-		priv->viu.vd2_if0_canvas0 =
-			CANVAS_ADDR2(priv->canvas_id_vd2_2) |
-			CANVAS_ADDR1(priv->canvas_id_vd2_1) |
-			CANVAS_ADDR0(priv->canvas_id_vd2_0);
-		priv->viu.viu_vd2_fmt_ctrl = VD_HORZ_Y_C_RATIO(1) |
-					     VD_HORZ_FMT_EN |
-					     VD_VERT_RPT_LINE0 |
-					     VD_VERT_INITIAL_PHASE(12) |
-					     VD_VERT_PHASE_STEP(fb->format->format ==
-								DRM_FORMAT_YUV420 ? 8 : 16) |
-					     VD_VERT_FMT_EN;
-		break;
-	}
+	if (meson_fb_is_amlogic_fbc(fb)) {
+		u32 afbc_left = round_down(src_x, 32);
+		u32 afbc_right = round_up(src_x + src_w, 32);
+		u32 afbc_top = round_down(src_y, 4);
+		u32 afbc_bottom = round_up(src_y + src_h, 4);
+		u32 afbc_hsize_in = round_up(fb->width, 32);
+		u32 afbc_vsize_in = round_up(fb->height, 4);
 
-	ch_x = src_x / fb->format->hsub;
-	ch_y = src_y / fb->format->vsub;
-	ch_w = DIV_ROUND_UP(src_w, fb->format->hsub);
-	ch_h = DIV_ROUND_UP(src_h, fb->format->vsub);
+		priv->viu.vd2_afbc = true;
+		meson_overlay_setup_afbc_mode(fb,
+					      &priv->viu.vd2_afbc_mode,
+					      &priv->viu.vd2_afbc_en,
+					      &priv->viu.vd2_afbc_conv_ctrl,
+					      &priv->viu.vd2_afbc_dec_def_color,
+					      &priv->viu.vd2_afbc_vd_cfmt_ctrl);
 
-	priv->viu.vd2_if0_luma_x0 = VD_X_START(src_x) | VD_X_END(src_x + src_w - 1);
-	priv->viu.vd2_if0_luma_y0 = VD_Y_START(src_y) | VD_Y_END(src_y + src_h - 1);
-	priv->viu.vd2_if0_chroma_x0 = VD_X_START(ch_x) | VD_X_END(ch_x + (ch_w ? ch_w - 1 : 0));
-	priv->viu.vd2_if0_chroma_y0 = VD_Y_START(ch_y) | VD_Y_END(ch_y + (ch_h ? ch_h - 1 : 0));
-	priv->viu.viu_vd2_fmt_w = VD_H_WIDTH(src_w) | VD_V_WIDTH(ch_w);
+		priv->viu.vd2_afbc_size_in =
+			AFBC_HSIZE_IN(afbc_hsize_in) |
+			AFBC_VSIZE_IN(afbc_vsize_in);
+		priv->viu.vd2_afbc_size_out =
+			AFBC_HSIZE_OUT(afbc_right - afbc_left) |
+			AFBC_VSIZE_OUT(afbc_bottom - afbc_top);
+		priv->viu.vd2_afbc_vd_cfmt_w =
+			AFBC_VD_H_WIDTH(afbc_right - afbc_left) |
+			AFBC_VD_V_WIDTH((afbc_right - afbc_left) / 2);
+		priv->viu.vd2_afbc_vd_cfmt_h =
+			AFBC_VD_HEIGHT((afbc_bottom - afbc_top) / 2);
+		priv->viu.vd2_afbc_mif_hor_scope =
+			AFBC_MIF_BLK_BGN_H(afbc_left / 32) |
+			AFBC_MIF_BLK_END_H((afbc_right / 32) - 1);
+		priv->viu.vd2_afbc_mif_ver_scope =
+			AFBC_MIF_BLK_BGN_V(afbc_top / 4) |
+			AFBC_MIF_BLK_END_V((afbc_bottom / 4) - 1);
+		priv->viu.vd2_afbc_pixel_hor_scope =
+			AFBC_DEC_PIXEL_BGN_H(src_x - afbc_left) |
+			AFBC_DEC_PIXEL_END_H(src_x + src_w - 1 - afbc_left);
+		priv->viu.vd2_afbc_pixel_ver_scope =
+			AFBC_DEC_PIXEL_BGN_V(src_y - afbc_top) |
+			AFBC_DEC_PIXEL_END_V(src_y + src_h - 1 - afbc_top);
 
-	priv->viu.vd2_planes = fb->format->num_planes;
-	switch (priv->viu.vd2_planes) {
-	case 3:
-		gem = drm_fb_dma_get_gem_obj(fb, 2);
-		priv->viu.vd2_addr2 = gem->dma_addr + fb->offsets[2];
-		priv->viu.vd2_stride2 = fb->pitches[2];
-		priv->viu.vd2_height2 =
-			drm_format_info_plane_height(fb->format, fb->height, 2);
-		fallthrough;
-	case 2:
-		gem = drm_fb_dma_get_gem_obj(fb, 1);
-		priv->viu.vd2_addr1 = gem->dma_addr + fb->offsets[1];
-		priv->viu.vd2_stride1 = fb->pitches[1];
-		priv->viu.vd2_height1 =
-			drm_format_info_plane_height(fb->format, fb->height, 1);
-		fallthrough;
-	case 1:
+		priv->viu.vd2_if0_gen_reg = 0;
+		priv->viu.vd2_if0_gen_reg2 = 0;
+		priv->viu.vd2_if0_canvas0 = 0;
+		priv->viu.viu_vd2_fmt_ctrl = 0;
+		priv->viu.viu_vd2_fmt_w = VD_H_WIDTH(src_w) |
+					  VD_V_WIDTH(DIV_ROUND_UP(src_w, 2));
+
 		gem = drm_fb_dma_get_gem_obj(fb, 0);
+		priv->viu.vd2_planes = 1;
 		priv->viu.vd2_addr0 = gem->dma_addr + fb->offsets[0];
 		priv->viu.vd2_stride0 = fb->pitches[0];
 		priv->viu.vd2_height0 =
 			drm_format_info_plane_height(fb->format, fb->height, 0);
-		break;
+		meson_overlay_setup_afbc_addrs(priv->viu.vd2_afbc_mode,
+					       priv->viu.vd2_addr0,
+					       priv->viu.vd2_stride0,
+					       priv->viu.vd2_height0,
+					       &priv->viu.vd2_afbc_head_addr,
+					       &priv->viu.vd2_afbc_body_addr);
+	} else {
+		u32 ch_x, ch_y, ch_w, ch_h;
+
+		priv->viu.vd2_afbc = false;
+		priv->viu.vd2_if0_gen_reg = VD_URGENT_CHROMA |
+					    VD_URGENT_LUMA |
+					    VD_HOLD_LINES(9) |
+					    VD_CHRO_RPT_LASTL_CTRL |
+					    VD_ENABLE;
+		priv->viu.vd2_if0_gen_reg2 = 0;
+		priv->viu.viu_vd2_fmt_ctrl = 0;
+
+		switch (fb->format->format) {
+		case DRM_FORMAT_YUYV:
+			priv->viu.vd2_if0_gen_reg |= VD_BYTES_PER_PIXEL(1);
+			priv->viu.vd2_if0_canvas0 =
+				CANVAS_ADDR2(priv->canvas_id_vd2_0) |
+				CANVAS_ADDR1(priv->canvas_id_vd2_0) |
+				CANVAS_ADDR0(priv->canvas_id_vd2_0);
+			priv->viu.viu_vd2_fmt_ctrl = VD_HORZ_Y_C_RATIO(1) |
+						     VD_HORZ_FMT_EN |
+						     VD_VERT_RPT_LINE0 |
+						     VD_VERT_INITIAL_PHASE(12) |
+						     VD_VERT_PHASE_STEP(16) |
+						     VD_VERT_FMT_EN;
+			break;
+		case DRM_FORMAT_NV12:
+		case DRM_FORMAT_NV21:
+			priv->viu.vd2_if0_gen_reg |= VD_SEPARATE_EN;
+			priv->viu.vd2_if0_canvas0 =
+				CANVAS_ADDR2(priv->canvas_id_vd2_1) |
+				CANVAS_ADDR1(priv->canvas_id_vd2_1) |
+				CANVAS_ADDR0(priv->canvas_id_vd2_0);
+			priv->viu.vd2_if0_gen_reg2 =
+				(fb->format->format == DRM_FORMAT_NV12) ?
+				VD_COLOR_MAP(1) : VD_COLOR_MAP(2);
+			priv->viu.viu_vd2_fmt_ctrl = VD_HORZ_Y_C_RATIO(1) |
+						     VD_HORZ_FMT_EN |
+						     VD_VERT_RPT_LINE0 |
+						     VD_VERT_INITIAL_PHASE(12) |
+						     VD_VERT_PHASE_STEP(8) |
+						     VD_VERT_FMT_EN;
+			break;
+		case DRM_FORMAT_YUV420:
+		case DRM_FORMAT_YVU420:
+		case DRM_FORMAT_YUV422:
+			priv->viu.vd2_if0_gen_reg |= VD_SEPARATE_EN;
+			if (fb->format->format == DRM_FORMAT_YVU420)
+				priv->viu.vd2_if0_canvas0 =
+					CANVAS_ADDR2(priv->canvas_id_vd2_1) |
+					CANVAS_ADDR1(priv->canvas_id_vd2_2) |
+					CANVAS_ADDR0(priv->canvas_id_vd2_0);
+			else
+				priv->viu.vd2_if0_canvas0 =
+					CANVAS_ADDR2(priv->canvas_id_vd2_2) |
+					CANVAS_ADDR1(priv->canvas_id_vd2_1) |
+					CANVAS_ADDR0(priv->canvas_id_vd2_0);
+			priv->viu.viu_vd2_fmt_ctrl =
+				VD_HORZ_Y_C_RATIO(1) |
+				VD_HORZ_FMT_EN |
+				VD_VERT_RPT_LINE0 |
+				VD_VERT_INITIAL_PHASE(12) |
+				VD_VERT_PHASE_STEP(fb->format->format ==
+						   DRM_FORMAT_YUV422 ? 16 : 8) |
+				VD_VERT_FMT_EN;
+			break;
+		}
+
+		ch_x = src_x / fb->format->hsub;
+		ch_y = src_y / fb->format->vsub;
+		ch_w = DIV_ROUND_UP(src_w, fb->format->hsub);
+		ch_h = DIV_ROUND_UP(src_h, fb->format->vsub);
+
+		priv->viu.vd2_if0_luma_x0 =
+			VD_X_START(src_x) | VD_X_END(src_x + src_w - 1);
+		priv->viu.vd2_if0_luma_y0 =
+			VD_Y_START(src_y) | VD_Y_END(src_y + src_h - 1);
+		priv->viu.vd2_if0_chroma_x0 =
+			VD_X_START(ch_x) | VD_X_END(ch_x + (ch_w ? ch_w - 1 : 0));
+		priv->viu.vd2_if0_chroma_y0 =
+			VD_Y_START(ch_y) | VD_Y_END(ch_y + (ch_h ? ch_h - 1 : 0));
+		priv->viu.viu_vd2_fmt_w = VD_H_WIDTH(src_w) | VD_V_WIDTH(ch_w);
+
+		priv->viu.vd2_planes = fb->format->num_planes;
+		switch (priv->viu.vd2_planes) {
+		case 3:
+			gem = drm_fb_dma_get_gem_obj(fb, 2);
+			priv->viu.vd2_addr2 = gem->dma_addr + fb->offsets[2];
+			priv->viu.vd2_stride2 = fb->pitches[2];
+			priv->viu.vd2_height2 =
+				drm_format_info_plane_height(fb->format, fb->height, 2);
+			fallthrough;
+		case 2:
+			gem = drm_fb_dma_get_gem_obj(fb, 1);
+			priv->viu.vd2_addr1 = gem->dma_addr + fb->offsets[1];
+			priv->viu.vd2_stride1 = fb->pitches[1];
+			priv->viu.vd2_height1 =
+				drm_format_info_plane_height(fb->format, fb->height, 1);
+			fallthrough;
+		case 1:
+			gem = drm_fb_dma_get_gem_obj(fb, 0);
+			priv->viu.vd2_addr0 = gem->dma_addr + fb->offsets[0];
+			priv->viu.vd2_stride0 = fb->pitches[0];
+			priv->viu.vd2_height0 =
+				drm_format_info_plane_height(fb->format, fb->height, 0);
+			break;
+		}
 	}
 
 	priv->viu.vd2_enabled = true;
@@ -1075,12 +1189,6 @@ static const struct drm_plane_helper_funcs meson_vd2_helper_funcs = {
 	.atomic_disable	= meson_vd2_atomic_disable,
 };
 
-static bool meson_vd2_format_mod_supported(struct drm_plane *plane,
-					   u32 format, u64 modifier)
-{
-	return modifier == DRM_FORMAT_MOD_LINEAR;
-}
-
 static const struct drm_plane_funcs meson_vd2_funcs = {
 	.update_plane		= drm_atomic_helper_update_plane,
 	.disable_plane		= drm_atomic_helper_disable_plane,
@@ -1088,20 +1196,18 @@ static const struct drm_plane_funcs meson_vd2_funcs = {
 	.reset			= drm_atomic_helper_plane_reset,
 	.atomic_duplicate_state	= drm_atomic_helper_plane_duplicate_state,
 	.atomic_destroy_state	= drm_atomic_helper_plane_destroy_state,
-	.format_mod_supported	= meson_vd2_format_mod_supported,
+	.format_mod_supported	= meson_overlay_format_mod_supported,
 };
 
 static const u32 meson_vd2_formats[] = {
 	DRM_FORMAT_NV12,
 	DRM_FORMAT_NV21,
 	DRM_FORMAT_YUV420,
+	DRM_FORMAT_YVU420,
 	DRM_FORMAT_YUV422,
 	DRM_FORMAT_YUYV,
-};
-
-static const u64 meson_vd2_modifiers[] = {
-	DRM_FORMAT_MOD_LINEAR,
-	DRM_FORMAT_MOD_INVALID,
+	DRM_FORMAT_YUV420_8BIT, /* Amlogic FBC Only */
+	DRM_FORMAT_YUV420_10BIT, /* Amlogic FBC Only */
 };
 
 int meson_overlay_vd2_create(struct meson_drm *priv)
@@ -1121,7 +1227,7 @@ int meson_overlay_vd2_create(struct meson_drm *priv)
 				       &meson_vd2_funcs,
 				       meson_vd2_formats,
 				       ARRAY_SIZE(meson_vd2_formats),
-				       meson_vd2_modifiers,
+				       format_modifiers,
 				       DRM_PLANE_TYPE_OVERLAY,
 				       "meson_vd2_el_plane");
 	if (ret)

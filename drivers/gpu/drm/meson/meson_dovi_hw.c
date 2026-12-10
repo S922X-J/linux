@@ -957,7 +957,7 @@ void meson_dovi_hw_commit_vsync(struct meson_drm *priv)
 		if (!priv->viu.vd1_afbc)
 			writel_bits_relaxed(GENMASK(9, 8), 0,
 					    priv->io_base + _REG(G12_VD1_IF0_GEN_REG3));
-		if (st->el_active)
+		if (st->el_active && !priv->viu.vd2_afbc)
 			writel_bits_relaxed(GENMASK(9, 8), 0,
 					    priv->io_base + _REG(G12_VD2_IF0_GEN_REG3));
 		dovi_commit_core1a(priv, st, core1a_reconfig, load_core1a_lut);

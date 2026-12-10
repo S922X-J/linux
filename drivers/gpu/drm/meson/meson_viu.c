@@ -486,6 +486,9 @@ void meson_viu_init(struct meson_drm *priv)
 			       priv->io_base + _REG(OSD2_BLEND_SRC_CTRL));
 		writel_relaxed(0, priv->io_base + _REG(VD1_BLEND_SRC_CTRL));
 		writel_relaxed(0, priv->io_base + _REG(VD2_BLEND_SRC_CTRL));
+		writel_relaxed(0, priv->io_base + _REG(VD1_AFBCD0_MISC_CTRL));
+		writel_relaxed(0, priv->io_base + _REG(VD2_AFBC_ENABLE));
+		writel_relaxed(0, priv->io_base + _REG(VD2_AFBCD1_MISC_CTRL));
 		writel_relaxed(0,
 				priv->io_base + _REG(VIU_OSD_BLEND_DUMMY_DATA0));
 		writel_relaxed(0,
