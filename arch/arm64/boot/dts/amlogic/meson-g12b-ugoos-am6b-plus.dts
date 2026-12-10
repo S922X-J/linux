@@ -366,12 +366,21 @@
 			};
 		};
 
-		/* HDMI audio glue */
+		/* HDMI I2S audio glue */
 		dai-link-7 {
 			sound-dai = <&tohdmitx TOHDMITX_I2S_OUT>;
 
 			codec {
 				sound-dai = <&hdmi_tx 0>;
+			};
+		};
+
+		/* HDMI S/PDIF compressed and HBR audio glue */
+		dai-link-8 {
+			sound-dai = <&tohdmitx TOHDMITX_SPDIF_OUT>;
+
+			codec {
+				sound-dai = <&hdmi_tx 1>;
 			};
 		};
 	};
