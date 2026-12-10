@@ -589,21 +589,13 @@ static void codec_hevc_show_frames(struct amvdec_session *sess)
 	}
 }
 
-static int
+static void
 codec_hevc_setup_workspace(struct amvdec_session *sess,
 			   struct codec_hevc *hevc)
 {
 	struct amvdec_core *core = sess->core;
 	u32 revision = core->platform->revision;
-	dma_addr_t wkaddr;
-
-	/* Allocate some memory for the HEVC decoder's state */
-	hevc->workspace_vaddr = dma_alloc_coherent(core->dev, SIZE_WORKSPACE,
-						   &wkaddr, GFP_KERNEL);
-	if (!hevc->workspace_vaddr)
-		return -ENOMEM;
-
-	hevc->workspace_paddr = wkaddr;
+	dma_addr_t wkaddr = hevc->workspace_paddr;
 
 	amvdec_write_dos(core, HEVCD_IPP_LINEBUFF_BASE, wkaddr + IPP_OFFSET);
 	amvdec_write_dos(core, HEVC_RPM_BUFFER, wkaddr + RPM_OFFSET);
@@ -640,8 +632,6 @@ codec_hevc_setup_workspace(struct amvdec_session *sess,
 				 wkaddr + DBLK_DATA2_OFFSET);
 
 	amvdec_write_dos(core, LMEM_DUMP_ADR, wkaddr + LMEM_OFFSET);
-
-	return 0;
 }
 
 static int codec_hevc_start(struct amvdec_session *sess)
@@ -668,9 +658,16 @@ static int codec_hevc_start(struct amvdec_session *sess)
 	hevc->consecutive_ref_errors = 0;
 	hevc->needs_resync         = false;
 
-	ret = codec_hevc_setup_workspace(sess, hevc);
-	if (ret)
+	/* Allocate memory for the HEVC decoder's state */
+	hevc->workspace_vaddr = dma_alloc_coherent(core->dev, SIZE_WORKSPACE,
+						   &hevc->workspace_paddr,
+						   GFP_KERNEL);
+	if (!hevc->workspace_vaddr) {
+		ret = -ENOMEM;
 		goto free_hevc;
+	}
+
+	codec_hevc_setup_workspace(sess, hevc);
 
 	val = BIT(0); /* stream_fetch_enable */
 	if (core->platform->revision >= VDEC_REVISION_G12A)
@@ -728,7 +725,7 @@ static int codec_hevc_start(struct amvdec_session *sess)
 					     &hevc->aux_paddr, GFP_KERNEL);
 	if (!hevc->aux_vaddr) {
 		ret = -ENOMEM;
-		goto free_hevc;
+		goto free_workspace;
 	}
 
 	amvdec_write_dos(core, HEVC_AUX_ADR, hevc->aux_paddr);
@@ -739,6 +736,9 @@ static int codec_hevc_start(struct amvdec_session *sess)
 
 	return 0;
 
+free_workspace:
+	dma_free_coherent(core->dev, SIZE_WORKSPACE,
+			  hevc->workspace_vaddr, hevc->workspace_paddr);
 free_hevc:
 	kfree(hevc);
 	return ret;
@@ -1794,18 +1794,32 @@ static void codec_hevc_fetch_rpm(struct amvdec_session *sess)
 	}
 }
 
-static void codec_hevc_resume(struct amvdec_session *sess)
+static int __codec_hevc_resume(struct amvdec_session *sess)
 {
 	struct codec_hevc *hevc = sess->priv;
 
-	if (codec_hevc_setup_buffers(sess, &hevc->common, hevc->is_10bit)) {
-		amvdec_abort(sess);
-		return;
-	}
+	if (codec_hevc_setup_buffers(sess, &hevc->common, hevc->is_10bit))
+		return -ENOMEM;
 
+	codec_hevc_setup_workspace(sess, hevc);
 	codec_hevc_setup_decode_head(sess, hevc->is_10bit);
 	codec_hevc_process_segment_header(sess);
-	if (codec_hevc_process_segment(sess))
+	return codec_hevc_process_segment(sess);
+}
+
+static void codec_hevc_resume(struct amvdec_session *sess)
+{
+	struct codec_hevc *hevc = sess->priv;
+	int ret;
+
+	if (!hevc)
+		return;
+
+	mutex_lock(&hevc->lock);
+	ret = __codec_hevc_resume(sess);
+	mutex_unlock(&hevc->lock);
+
+	if (ret)
 		amvdec_abort(sess);
 }
 
@@ -1938,9 +1952,18 @@ static irqreturn_t codec_hevc_threaded_isr(struct amvdec_session *sess)
 		goto unlock;
 	}
 	if (ret > 0) {
-		amvdec_src_change(sess, hevc->width, hevc->height, 16,
-				  hevc->is_10bit ? 10 : 8);
-		goto unlock;
+		u32 width = hevc->width;
+		u32 height = hevc->height;
+		u32 bitdepth = hevc->is_10bit ? 10 : 8;
+
+		/*
+		 * Release hevc->lock before amvdec_src_change(), which may
+		 * synchronously invoke codec_hevc_resume() on the fast path
+		 * when CAPTURE buffers already match.
+		 */
+		mutex_unlock(&hevc->lock);
+		amvdec_src_change(sess, width, height, 16, bitdepth);
+		return IRQ_HANDLED;
 	}
 
 	codec_hevc_process_segment_header(sess);
