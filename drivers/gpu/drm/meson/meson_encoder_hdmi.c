@@ -190,6 +190,13 @@ static enum drm_mode_status meson_encoder_hdmi_mode_valid(struct drm_bridge *bri
 	    !drm_mode_is_420_also(display_info, mode))
 		return MODE_BAD;
 
+	/* 8-bit YUV420 still has to fit within the sink's TMDS limit. */
+	if (display_info->max_tmds_clock > 0 &&
+	    (drm_mode_is_420_only(display_info, mode) ||
+	     drm_mode_is_420_also(display_info, mode)) &&
+	    clock > display_info->max_tmds_clock * 2000ULL)
+		return MODE_CLOCK_HIGH;
+
 	/* Check against non-VIC supported modes */
 	if (!vic) {
 		status = meson_venc_hdmi_supported_mode(mode);
