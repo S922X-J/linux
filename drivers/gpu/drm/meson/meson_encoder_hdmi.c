@@ -56,6 +56,8 @@ struct meson_encoder_hdmi {
 	struct meson_drm *priv;
 	unsigned long output_bus_fmt;
 	struct cec_notifier *cec_notifier;
+	bool hdr10plus_supported;
+	u8 hdr10plus_app_version;
 };
 
 #define bridge_to_meson_encoder_hdmi(x) \
@@ -527,14 +529,65 @@ static int meson_encoder_hdmi_atomic_check(struct drm_bridge *bridge,
 	return 0;
 }
 
+static void
+meson_encoder_hdmi_parse_hdr10plus_edid(struct meson_encoder_hdmi *encoder_hdmi,
+					const u8 *edid, size_t edid_len)
+{
+	size_t blk;
+
+	encoder_hdmi->hdr10plus_supported = false;
+	encoder_hdmi->hdr10plus_app_version = 0;
+
+	if (!edid || edid_len < 256)
+		return;
+
+	for (blk = 128; blk + 128 <= edid_len; blk += 128) {
+		const u8 *ext = edid + blk;
+		u8 dtd_off;
+		size_t pos = 4;
+
+		if (ext[0] != 0x02) /* CTA-861 extension */
+			continue;
+		dtd_off = ext[2];
+		if (dtd_off < 4 || dtd_off > 127)
+			continue;
+
+		while (pos < dtd_off) {
+			u8 hdr = ext[pos];
+			u8 tag = (hdr >> 5) & 0x07u;
+			u8 dlen = hdr & 0x1fu;
+			size_t total = (size_t)dlen + 1;
+
+			if (pos + total > dtd_off)
+				break;
+
+			/*
+			 * CTA-861 Extended Tag 0x01 (VSVDB) with HDR10+ IEEE
+			 * OUI 0x90848b (LSB first: 0x8b, 0x84, 0x90).
+			 */
+			if (tag == 7 && dlen >= 5 &&
+			    ext[pos + 1] == 0x01 &&
+			    ext[pos + 2] == 0x8b &&
+			    ext[pos + 3] == 0x84 &&
+			    ext[pos + 4] == 0x90) {
+				encoder_hdmi->hdr10plus_supported = true;
+				encoder_hdmi->hdr10plus_app_version =
+					ext[pos + 5] & 0x03;
+				dev_dbg(encoder_hdmi->priv->dev,
+					"HDMI sink supports HDR10+ app_ver=%u\n",
+					encoder_hdmi->hdr10plus_app_version);
+				return;
+			}
+			pos += total;
+		}
+	}
+}
+
 static void meson_encoder_hdmi_hpd_notify(struct drm_bridge *bridge,
 					  struct drm_connector *connector,
 					  enum drm_connector_status status)
 {
 	struct meson_encoder_hdmi *encoder_hdmi = bridge_to_meson_encoder_hdmi(bridge);
-
-	if (!encoder_hdmi->cec_notifier && !encoder_hdmi->priv->dovi)
-		return;
 
 	if (status == connector_status_connected) {
 		const struct drm_edid *drm_edid;
@@ -542,8 +595,11 @@ static void meson_encoder_hdmi_hpd_notify(struct drm_bridge *bridge,
 
 		drm_edid = drm_bridge_edid_read(encoder_hdmi->bridge.next_bridge,
 						encoder_hdmi->connector);
-		if (!drm_edid)
+		if (!drm_edid) {
+			encoder_hdmi->hdr10plus_supported = false;
+			encoder_hdmi->hdr10plus_app_version = 0;
 			return;
+		}
 
 		/*
 		 * FIXME: The CEC physical address should be set using
@@ -553,10 +609,18 @@ static void meson_encoder_hdmi_hpd_notify(struct drm_bridge *bridge,
 		 * drm_edid_connector_update().
 		 */
 		edid = drm_edid_raw(drm_edid);
-		if (edid && drm_edid_valid(drm_edid))
+		if (edid && drm_edid_valid(drm_edid)) {
+			size_t edid_len = (size_t)(1 + edid->extensions) * 128;
+
 			meson_dovi_update_edid(encoder_hdmi->priv,
-					       (const u8 *)edid,
-					       (size_t)(1 + edid->extensions) * 128);
+					       (const u8 *)edid, edid_len);
+			meson_encoder_hdmi_parse_hdr10plus_edid(encoder_hdmi,
+								(const u8 *)edid,
+								edid_len);
+		} else {
+			encoder_hdmi->hdr10plus_supported = false;
+			encoder_hdmi->hdr10plus_app_version = 0;
+		}
 
 		if (encoder_hdmi->cec_notifier)
 			cec_notifier_set_phys_addr_from_edid(encoder_hdmi->cec_notifier,
@@ -564,7 +628,12 @@ static void meson_encoder_hdmi_hpd_notify(struct drm_bridge *bridge,
 
 		drm_edid_free(drm_edid);
 	} else {
+		encoder_hdmi->hdr10plus_supported = false;
+		encoder_hdmi->hdr10plus_app_version = 0;
+		encoder_hdmi->priv->hdr10plus_vsi_sent = false;
 		meson_dovi_update_edid(encoder_hdmi->priv, NULL, 0);
+		if (encoder_hdmi->bridge.next_bridge)
+			dw_hdmi_bridge_clear_vsi_infoframe(encoder_hdmi->bridge.next_bridge);
 		if (encoder_hdmi->cec_notifier)
 			cec_notifier_phys_addr_invalidate(encoder_hdmi->cec_notifier);
 	}
@@ -763,10 +832,17 @@ void meson_encoder_hdmi_update_vsi(struct meson_drm *priv,
 		return;
 
 	next_bridge = encoder_hdmi->bridge.next_bridge;
-	if (vsif && len >= 7)
+	if (vsif && len >= 7) {
+		/* Do not emit HDR10+ VSIF (OUI 0x90848b) to an unsupported sink */
+		if (vsif[4] == 0x8b && vsif[5] == 0x84 && vsif[6] == 0x90 &&
+		    !encoder_hdmi->hdr10plus_supported) {
+			dw_hdmi_bridge_clear_vsi_infoframe(next_bridge);
+			return;
+		}
 		dw_hdmi_bridge_write_vsi_infoframe(next_bridge, vsif, len);
-	else
+	} else {
 		dw_hdmi_bridge_clear_vsi_infoframe(next_bridge);
+	}
 }
 
 void meson_encoder_hdmi_remove(struct meson_drm *priv)

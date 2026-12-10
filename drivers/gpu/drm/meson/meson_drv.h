@@ -223,6 +223,7 @@ struct meson_drm {
 	} afbcd;
 
 	struct meson_dovi_ctx *dovi;
+	bool hdr10plus_vsi_sent;
 };
 
 static inline int meson_vpu_is_compatible(struct meson_drm *priv,
