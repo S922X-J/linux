@@ -378,6 +378,10 @@ void esparser_queue_all_src(struct work_struct *work)
 		container_of(work, struct amvdec_session, esparser_queue_work);
 
 	mutex_lock(&sess->lock);
+	if (sess->status == STATUS_STOPPED || !sess->vififo_size) {
+		mutex_unlock(&sess->lock);
+		return;
+	}
 	v4l2_m2m_for_each_src_buf_safe(sess->m2m_ctx, buf, n) {
 		if (sess->should_stop)
 			break;

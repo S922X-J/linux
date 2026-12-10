@@ -85,6 +85,14 @@ u32 amvdec_amfbc_size(u32 width, u32 height, u32 is_10bit, u32 use_mmu)
 }
 EXPORT_SYMBOL_GPL(amvdec_amfbc_size);
 
+u32 amvdec_amfbc_scatter_size(u32 width, u32 height, u32 is_10bit)
+{
+	u32 body_size = amvdec_amfbc_body_size(width, height, is_10bit, 1);
+
+	return ALIGN(MMU_COMPRESS_HEADER_SIZE + body_size, SZ_64K);
+}
+EXPORT_SYMBOL_GPL(amvdec_amfbc_scatter_size);
+
 static int canvas_alloc(struct amvdec_session *sess, u8 *canvas_id)
 {
 	int ret;
@@ -301,6 +309,14 @@ static void dst_buf_done(struct amvdec_session *sess,
 		vb2_set_plane_payload(&vbuf->vb2_buf, 1, output_size / 4);
 		vb2_set_plane_payload(&vbuf->vb2_buf, 2, output_size / 4);
 		break;
+	case V4L2_PIX_FMT_AM21C:
+	case V4L2_PIX_FMT_AM21C10:
+		vb2_set_plane_payload(&vbuf->vb2_buf, 0,
+				      amvdec_amfbc_scatter_size(sess->width,
+								sess->height,
+								sess->pixfmt_cap ==
+								V4L2_PIX_FMT_AM21C10));
+		break;
 	}
 
 	vbuf->vb2_buf.timestamp = timestamp;
@@ -477,8 +493,9 @@ void amvdec_set_par_from_dar(struct amvdec_session *sess,
 }
 EXPORT_SYMBOL_GPL(amvdec_set_par_from_dar);
 
-void amvdec_src_change(struct amvdec_session *sess, u32 width,
-		       u32 height, u32 dpb_size, u32 bitdepth)
+void amvdec_src_change_crop(struct amvdec_session *sess, u32 width,
+			    u32 height, const struct v4l2_rect *compose,
+			    u32 dpb_size, u32 bitdepth)
 {
 	static const struct v4l2_event ev = {
 		.type = V4L2_EVENT_SOURCE_CHANGE,
@@ -493,7 +510,10 @@ void amvdec_src_change(struct amvdec_session *sess, u32 width,
 	if (sess->streamon_cap &&
 	    sess->width == width &&
 	    sess->height == height &&
-	    (!sess->bitdepth || sess->bitdepth == bitdepth) &&
+	    (sess->bitdepth == bitdepth ||
+	     (!sess->bitdepth &&
+	      amvdec_pixfmt_matches_bitdepth(sess->pixfmt_cap, bitdepth))) &&
+	    !memcmp(&sess->compose, compose, sizeof(*compose)) &&
 	    dpb_size <= sess->num_dst_bufs) {
 		sess->bitdepth = bitdepth;
 		if (sess->fmt_out->codec_ops->resume)
@@ -504,12 +524,28 @@ void amvdec_src_change(struct amvdec_session *sess, u32 width,
 	sess->changed_format = 0;
 	sess->width = width;
 	sess->height = height;
+	sess->compose = *compose;
 	sess->bitdepth = bitdepth;
+	if (!amvdec_pixfmt_matches_bitdepth(sess->pixfmt_cap, bitdepth))
+		sess->pixfmt_cap = sess->fmt_out->pixfmts_cap[0];
 	sess->status = STATUS_NEEDS_RESUME;
 
 	dev_dbg(sess->core->dev, "Res. changed (%ux%u), DPB %u, bitdepth %u\n",
 		width, height, dpb_size, bitdepth);
 	v4l2_event_queue_fh(&sess->fh, &ev);
+}
+EXPORT_SYMBOL_GPL(amvdec_src_change_crop);
+
+void amvdec_src_change(struct amvdec_session *sess, u32 width,
+		       u32 height, u32 dpb_size, u32 bitdepth)
+{
+	struct v4l2_rect compose = {
+		.width = width,
+		.height = height,
+	};
+
+	amvdec_src_change_crop(sess, width, height, &compose, dpb_size,
+			       bitdepth);
 }
 EXPORT_SYMBOL_GPL(amvdec_src_change);
 

@@ -28,9 +28,11 @@ u32 amvdec_read_parser(struct amvdec_core *core, u32 reg);
 void amvdec_write_parser(struct amvdec_core *core, u32 reg, u32 val);
 
 /* Helpers for the Amlogic compressed framebuffer format */
+#define MMU_COMPRESS_HEADER_SIZE 0x48000
 u32 amvdec_amfbc_body_size(u32 width, u32 height, u32 is_10bit, u32 use_mmu);
 u32 amvdec_amfbc_head_size(u32 width, u32 height);
 u32 amvdec_amfbc_size(u32 width, u32 height, u32 is_10bit, u32 use_mmu);
+u32 amvdec_amfbc_scatter_size(u32 width, u32 height, u32 is_10bit);
 
 /**
  * amvdec_dst_buf_done_idx() - Signal that a buffer is done decoding
@@ -73,14 +75,18 @@ void amvdec_set_par_from_dar(struct amvdec_session *sess,
 			     u32 dar_num, u32 dar_den);
 
 /**
- * amvdec_src_change() - Notify new resolution/DPB size to the core
+ * amvdec_src_change_crop() - Notify new resolution/crop/DPB size to the core
  *
  * @sess: current session
- * @width: picture width detected by the hardware
- * @height: picture height detected by the hardware
+ * @width: coded picture width detected by the hardware
+ * @height: coded picture height detected by the hardware
+ * @compose: visible picture crop rectangle
  * @dpb_size: Decoded Picture Buffer size (= amount of buffers for decoding)
  * @bitdepth: Bit depth (usually 10 or 8) of the coded content
  */
+void amvdec_src_change_crop(struct amvdec_session *sess, u32 width,
+			    u32 height, const struct v4l2_rect *compose,
+			    u32 dpb_size, u32 bitdepth);
 void amvdec_src_change(struct amvdec_session *sess, u32 width,
 		       u32 height, u32 dpb_size, u32 bitdepth);
 

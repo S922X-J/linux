@@ -889,11 +889,13 @@ static void codec_vp9_set_sao(struct amvdec_session *sess,
 	u32 val;
 
 	if (codec_hevc_use_downsample(sess->pixfmt_cap, vp9->is_10bit))
-		buf_y_paddr =
-			vp9->common.fbc_buffer_paddr[vb->index];
+		buf_y_paddr = vp9->common.fbc_buffer_paddr[vb->index];
+	else if (codec_hevc_use_mmu(core->platform->revision, sess->pixfmt_cap,
+				    vp9->is_10bit))
+		buf_y_paddr = vb2_dma_contig_plane_dma_addr(vb, 0) +
+			      MMU_COMPRESS_HEADER_SIZE;
 	else
-		buf_y_paddr =
-		       vb2_dma_contig_plane_dma_addr(vb, 0);
+		buf_y_paddr = vb2_dma_contig_plane_dma_addr(vb, 0);
 
 	if (codec_hevc_use_fbc(sess->pixfmt_cap, vp9->is_10bit)) {
 		val = amvdec_read_dos(core, HEVC_SAO_CTRL5) & ~0xff0000;
@@ -923,6 +925,8 @@ static void codec_vp9_set_sao(struct amvdec_session *sess,
 		amvdec_write_dos(core, HEVC_CM_HEADER_START_ADDR, header_adr);
 		/* use HEVC_CM_HEADER_START_ADDR */
 		amvdec_write_dos_bits(core, HEVC_SAO_CTRL5, BIT(10));
+	} else if (core->platform->revision >= VDEC_REVISION_G12A) {
+		amvdec_clear_dos_bits(core, HEVC_SAO_CTRL5, BIT(10));
 	}
 
 	amvdec_write_dos(core, HEVC_SAO_Y_LENGTH,

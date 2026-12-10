@@ -3,14 +3,13 @@
  * Copyright (C) 2018 Maxime Jourdan <mjourdan@baylibre.com>
  */
 
+#include <asm/barrier.h>
 #include <media/v4l2-mem2mem.h>
 #include <media/videobuf2-dma-contig.h>
 
 #include "codec_hevc_common.h"
 #include "vdec_helpers.h"
 #include "hevc_regs.h"
-
-#define MMU_COMPRESS_HEADER_SIZE 0x48000
 
 const u16 vdec_hevc_parser_cmd[] = {
 	0x0401,	0x8401,	0x0800,	0x0402,
@@ -291,13 +290,30 @@ int codec_hevc_setup_buffers(struct amvdec_session *sess,
 {
 	struct amvdec_core *core = sess->core;
 	struct device *dev = core->dev;
+	u32 use_mmu = codec_hevc_use_mmu(core->platform->revision,
+					 sess->pixfmt_cap, is_10bit);
+	u32 use_downsample = codec_hevc_use_downsample(sess->pixfmt_cap,
+						       is_10bit);
 	int ret;
 
 	/* Free any previous allocations on mid-stream resume */
 	codec_hevc_free_fbc_buffers(sess, comm);
 
-	if (codec_hevc_use_mmu(core->platform->revision,
-			       sess->pixfmt_cap, is_10bit)) {
+	if (use_mmu) {
+		u32 mmu_size = use_downsample ?
+			amvdec_amfbc_size(sess->width, sess->height,
+					  is_10bit, 1) :
+			amvdec_amfbc_body_size(sess->width, sess->height,
+					       is_10bit, 1);
+		u32 mmu_pages = DIV_ROUND_UP(mmu_size, SZ_4K);
+
+		if (mmu_pages > MMU_MAP_SIZE / sizeof(u32)) {
+			dev_err(dev,
+				"AMFBC MMU map exceeded (%u pages) for %ux%u\n",
+				mmu_pages, sess->width, sess->height);
+			return -EINVAL;
+		}
+
 		comm->mmu_map_vaddr = dma_alloc_coherent(dev, MMU_MAP_SIZE,
 							 &comm->mmu_map_paddr,
 							 GFP_KERNEL);
@@ -305,9 +321,7 @@ int codec_hevc_setup_buffers(struct amvdec_session *sess,
 			return -ENOMEM;
 	}
 
-	if (codec_hevc_use_mmu(core->platform->revision,
-			       sess->pixfmt_cap, is_10bit) ||
-	    codec_hevc_use_downsample(sess->pixfmt_cap, is_10bit)) {
+	if (use_downsample) {
 		ret = codec_hevc_alloc_fbc_buffers(sess, comm, is_10bit);
 		if (ret)
 			return ret;
@@ -333,14 +347,28 @@ void codec_hevc_fill_mmu_map(struct amvdec_session *sess,
 	u32 first_page;
 	u32 i;
 
-	if (!mmu_map || vb->index >= MAX_REF_PIC_NUM ||
-	    !comm->fbc_buffer_vaddr[vb->index])
+	if (!mmu_map || vb->index >= MAX_REF_PIC_NUM)
 		return;
 
-	size = comm->fbc_buffer_size;
-	nb_pages = min_t(u32, size / SZ_4K, MMU_MAP_SIZE / sizeof(*mmu_map));
-	first_page = comm->fbc_buffer_paddr[vb->index] >> 12;
+	if (codec_hevc_use_downsample(sess->pixfmt_cap, is_10bit)) {
+		if (!comm->fbc_buffer_vaddr[vb->index])
+			return;
+
+		size = comm->fbc_buffer_size;
+		first_page = comm->fbc_buffer_paddr[vb->index] >> 12;
+	} else {
+		dma_addr_t body_paddr = vb2_dma_contig_plane_dma_addr(vb, 0) +
+					MMU_COMPRESS_HEADER_SIZE;
+
+		size = amvdec_amfbc_body_size(sess->width, sess->height,
+					      is_10bit, 1);
+		first_page = body_paddr >> 12;
+	}
+
+	nb_pages = min_t(u32, DIV_ROUND_UP(size, SZ_4K),
+			 MMU_MAP_SIZE / sizeof(*mmu_map));
 	for (i = 0; i < nb_pages; ++i)
 		mmu_map[i] = first_page + i;
+	dma_wmb();
 }
 EXPORT_SYMBOL_GPL(codec_hevc_fill_mmu_map);

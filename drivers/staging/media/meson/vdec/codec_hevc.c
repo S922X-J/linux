@@ -298,6 +298,8 @@ struct codec_hevc {
 
 	/* Coded resolution reported by the hardware */
 	u32 width, height;
+	/* Conformance window crop rectangle */
+	u32 crop_left, crop_top;
 	/* Resolution minus the conformance window offsets */
 	u32 dst_width, dst_height;
 
@@ -1020,14 +1022,14 @@ codec_hevc_set_sao(struct amvdec_session *sess, struct hevc_frame *frame)
 	amvdec_write_dos(core, HEVC_SAO_PIC_SIZE_LCU,
 			 (hevc->lcu_x_num - 1) | (hevc->lcu_y_num - 1) << 16);
 
-	if (codec_hevc_use_downsample(sess->pixfmt_cap, hevc->is_10bit) ||
-	    codec_hevc_use_mmu(core->platform->revision, sess->pixfmt_cap,
-			       hevc->is_10bit))
-		buf_y_paddr =
-		     hevc->common.fbc_buffer_paddr[vb->index];
+	if (codec_hevc_use_downsample(sess->pixfmt_cap, hevc->is_10bit))
+		buf_y_paddr = hevc->common.fbc_buffer_paddr[vb->index];
+	else if (codec_hevc_use_mmu(core->platform->revision, sess->pixfmt_cap,
+				    hevc->is_10bit))
+		buf_y_paddr = vb2_dma_contig_plane_dma_addr(vb, 0) +
+			      MMU_COMPRESS_HEADER_SIZE;
 	else
-		buf_y_paddr =
-		       vb2_dma_contig_plane_dma_addr(vb, 0);
+		buf_y_paddr = vb2_dma_contig_plane_dma_addr(vb, 0);
 
 	if (codec_hevc_use_fbc(sess->pixfmt_cap, hevc->is_10bit)) {
 		val = amvdec_read_dos(core, HEVC_SAO_CTRL5) & ~0xff0000;
@@ -1056,6 +1058,9 @@ codec_hevc_set_sao(struct amvdec_session *sess, struct hevc_frame *frame)
 		/* use HEVC_CM_HEADER_START_ADDR */
 		amvdec_write_dos_bits(core, HEVC_SAO_CTRL5, BIT(10));
 		amvdec_write_dos_bits(core, HEVC_SAO_CTRL9, BIT(0));
+	} else if (core->platform->revision >= VDEC_REVISION_G12A) {
+		amvdec_clear_dos_bits(core, HEVC_SAO_CTRL5, BIT(10));
+		amvdec_clear_dos_bits(core, HEVC_SAO_CTRL9, BIT(0));
 	}
 
 	amvdec_write_dos(core, HEVC_SAO_Y_LENGTH,
@@ -1665,6 +1670,7 @@ static int codec_hevc_process_rpm(struct amvdec_session *sess)
 	union rpm_param *param = &hevc->rpm_param;
 	int src_changed = 0;
 	u32 width, height;
+	u32 crop_left, crop_top;
 	u32 dst_width, dst_height;
 	u32 lcu_size_log2, lcu_size;
 	u32 lcu_x_num, lcu_y_num, lcu_total;
@@ -1717,14 +1723,22 @@ static int codec_hevc_process_rpm(struct amvdec_session *sess)
 
 	use_mmu = codec_hevc_use_mmu(core->platform->revision,
 				     sess->pixfmt_cap, is_10bit);
-	if (use_mmu &&
-	    amvdec_amfbc_size(width, height, is_10bit, use_mmu) / SZ_4K >
-	    MMU_MAP_SIZE / sizeof(u32)) {
-		dev_err(core->dev, "HEVC MMU map exceeded for %ux%u\n",
-			width, height);
-		return -EINVAL;
+	if (use_mmu) {
+		u32 mmu_size = codec_hevc_use_downsample(sess->pixfmt_cap,
+							 is_10bit) ?
+			amvdec_amfbc_size(width, height, is_10bit, 1) :
+			amvdec_amfbc_body_size(width, height, is_10bit, 1);
+
+		if (DIV_ROUND_UP(mmu_size, SZ_4K) >
+		    MMU_MAP_SIZE / sizeof(u32)) {
+			dev_err(core->dev, "HEVC MMU map exceeded for %ux%u\n",
+				width, height);
+			return -EINVAL;
+		}
 	}
 
+	crop_left = 0;
+	crop_top = 0;
 	dst_width = width;
 	dst_height = height;
 
@@ -1741,12 +1755,12 @@ static int codec_hevc_process_rpm(struct amvdec_session *sess)
 			break;
 		}
 
-		crop_w = sub_width *
-			 ((u32)param->p.conf_win_left_offset +
-			  param->p.conf_win_right_offset);
-		crop_h = sub_height *
-			 ((u32)param->p.conf_win_top_offset +
-			  param->p.conf_win_bottom_offset);
+		crop_left = sub_width * (u32)param->p.conf_win_left_offset;
+		crop_top = sub_height * (u32)param->p.conf_win_top_offset;
+		crop_w = crop_left +
+			 sub_width * (u32)param->p.conf_win_right_offset;
+		crop_h = crop_top +
+			 sub_height * (u32)param->p.conf_win_bottom_offset;
 		if (crop_w >= width || crop_h >= height) {
 			dev_err(core->dev,
 				"Invalid HEVC conformance crop (%ux%u vs %ux%u)\n",
@@ -1760,6 +1774,8 @@ static int codec_hevc_process_rpm(struct amvdec_session *sess)
 
 	if (width != hevc->width ||
 	    height != hevc->height ||
+	    crop_left != hevc->crop_left ||
+	    crop_top != hevc->crop_top ||
 	    dst_width != hevc->dst_width ||
 	    dst_height != hevc->dst_height ||
 	    lcu_size != hevc->lcu_size ||
@@ -1768,6 +1784,8 @@ static int codec_hevc_process_rpm(struct amvdec_session *sess)
 
 	hevc->width = width;
 	hevc->height = height;
+	hevc->crop_left = crop_left;
+	hevc->crop_top = crop_top;
 	hevc->lcu_size = lcu_size;
 	hevc->lcu_x_num = lcu_x_num;
 	hevc->lcu_y_num = lcu_y_num;
@@ -1799,9 +1817,11 @@ static void codec_hevc_fetch_rpm(struct amvdec_session *sess)
 static int __codec_hevc_resume(struct amvdec_session *sess)
 {
 	struct codec_hevc *hevc = sess->priv;
+	int ret;
 
-	if (codec_hevc_setup_buffers(sess, &hevc->common, hevc->is_10bit))
-		return -ENOMEM;
+	ret = codec_hevc_setup_buffers(sess, &hevc->common, hevc->is_10bit);
+	if (ret)
+		return ret;
 
 	codec_hevc_setup_workspace(sess, hevc);
 	codec_hevc_setup_decode_head(sess, hevc->is_10bit);
@@ -1968,17 +1988,24 @@ static irqreturn_t codec_hevc_threaded_isr(struct amvdec_session *sess)
 		goto unlock;
 	}
 	if (ret > 0) {
+		struct v4l2_rect compose = {
+			.left = hevc->crop_left,
+			.top = hevc->crop_top,
+			.width = hevc->dst_width,
+			.height = hevc->dst_height,
+		};
 		u32 width = hevc->width;
 		u32 height = hevc->height;
 		u32 bitdepth = hevc->is_10bit ? 10 : 8;
 
 		/*
-		 * Release hevc->lock before amvdec_src_change(), which may
+		 * Release hevc->lock before amvdec_src_change_crop(), which may
 		 * synchronously invoke codec_hevc_resume() on the fast path
 		 * when CAPTURE buffers already match.
 		 */
 		mutex_unlock(&hevc->lock);
-		amvdec_src_change(sess, width, height, 16, bitdepth);
+		amvdec_src_change_crop(sess, width, height, &compose, 16,
+				       bitdepth);
 		return IRQ_HANDLED;
 	}
 

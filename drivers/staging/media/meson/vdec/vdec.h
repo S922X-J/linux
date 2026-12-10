@@ -193,6 +193,7 @@ enum amvdec_status {
  * @src_buffer_size: size in bytes of the OUTPUT buffers' only plane
  * @width: current picture width
  * @height: current picture height
+ * @compose: visible picture crop rectangle
  * @colorspace: current colorspace
  * @bitdepth: current bitstream bit depth
  * @ycbcr_enc: current ycbcr_enc
@@ -243,6 +244,7 @@ struct amvdec_session {
 
 	u32 width;
 	u32 height;
+	struct v4l2_rect compose;
 	u32 colorspace;
 	u32 bitdepth;
 	u8 ycbcr_enc;
@@ -287,6 +289,26 @@ struct amvdec_session {
 static inline struct amvdec_session *file_to_amvdec_session(struct file *filp)
 {
 	return container_of(file_to_v4l2_fh(filp), struct amvdec_session, fh);
+}
+
+static inline bool amvdec_pixfmt_is_amfbc(u32 pixfmt)
+{
+	return pixfmt == V4L2_PIX_FMT_AM21C || pixfmt == V4L2_PIX_FMT_AM21C10;
+}
+
+static inline bool amvdec_pixfmt_matches_bitdepth(u32 pixfmt, u32 bitdepth)
+{
+	if (!bitdepth)
+		return true;
+
+	switch (pixfmt) {
+	case V4L2_PIX_FMT_AM21C10:
+		return bitdepth == 10;
+	case V4L2_PIX_FMT_AM21C:
+		return bitdepth == 8;
+	default:
+		return true;
+	}
 }
 
 u32 amvdec_get_output_size(struct amvdec_session *sess);

@@ -193,6 +193,7 @@ static int vdec_queue_setup(struct vb2_queue *q, unsigned int *num_buffers,
 {
 	struct amvdec_session *sess = vb2_get_drv_priv(q);
 	u32 output_size = amvdec_get_output_size(sess);
+	u32 fbc_size;
 
 	if (*num_planes) {
 		switch (q->type) {
@@ -214,6 +215,15 @@ static int vdec_queue_setup(struct vb2_queue *q, unsigned int *num_buffers,
 				    sizes[0] < output_size ||
 				    sizes[1] < output_size / 4 ||
 				    sizes[2] < output_size / 4)
+					return -EINVAL;
+				break;
+			case V4L2_PIX_FMT_AM21C:
+			case V4L2_PIX_FMT_AM21C10:
+				fbc_size = amvdec_amfbc_scatter_size(sess->width,
+								     sess->height,
+								     sess->pixfmt_cap ==
+								     V4L2_PIX_FMT_AM21C10);
+				if (*num_planes != 1 || sizes[0] < fbc_size)
 					return -EINVAL;
 				break;
 			default:
@@ -244,6 +254,14 @@ static int vdec_queue_setup(struct vb2_queue *q, unsigned int *num_buffers,
 			sizes[1] = output_size / 4;
 			sizes[2] = output_size / 4;
 			*num_planes = 3;
+			break;
+		case V4L2_PIX_FMT_AM21C:
+		case V4L2_PIX_FMT_AM21C10:
+			sizes[0] = amvdec_amfbc_scatter_size(sess->width,
+							     sess->height,
+							     sess->pixfmt_cap ==
+							     V4L2_PIX_FMT_AM21C10);
+			*num_planes = 1;
 			break;
 		default:
 			return -EINVAL;
@@ -412,6 +430,8 @@ static void vdec_stop_streaming(struct vb2_queue *q)
 		vdec_free_canvas(sess);
 		dma_free_coherent(sess->core->dev, sess->vififo_size,
 				  sess->vififo_vaddr, sess->vififo_paddr);
+		sess->vififo_vaddr = NULL;
+		sess->vififo_size = 0;
 		vdec_reset_timestamps(sess);
 		vdec_reset_bufs_recycle(sess);
 		kfree(sess->priv);
@@ -479,9 +499,10 @@ find_format(const struct amvdec_format *fmts, u32 size, u32 pixfmt)
 static unsigned int
 vdec_supports_pixfmt_cap(const struct amvdec_format *fmt_out, u32 pixfmt_cap)
 {
-	int i;
+	unsigned int i;
 
-	for (i = 0; fmt_out->pixfmts_cap[i]; i++)
+	for (i = 0; i < ARRAY_SIZE(fmt_out->pixfmts_cap) &&
+	     fmt_out->pixfmts_cap[i]; i++)
 		if (fmt_out->pixfmts_cap[i] == pixfmt_cap)
 			return 1;
 
@@ -527,7 +548,9 @@ vdec_try_fmt_common(struct amvdec_session *sess, u32 size,
 		pixmp->num_planes = 1;
 	} else if (f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
 		fmt_out = sess->fmt_out;
-		if (!vdec_supports_pixfmt_cap(fmt_out, pixmp->pixelformat))
+		if (!vdec_supports_pixfmt_cap(fmt_out, pixmp->pixelformat) ||
+		    !amvdec_pixfmt_matches_bitdepth(pixmp->pixelformat,
+						    sess->bitdepth))
 			pixmp->pixelformat = fmt_out->pixfmts_cap[0];
 
 		memset(pfmt[1].reserved, 0, sizeof(pfmt[1].reserved));
@@ -548,6 +571,15 @@ vdec_try_fmt_common(struct amvdec_session *sess, u32 size,
 			pfmt[2].sizeimage = output_size / 2;
 			pfmt[2].bytesperline = ALIGN(pixmp->width, 32) / 2;
 			pixmp->num_planes = 3;
+		} else if (amvdec_pixfmt_is_amfbc(pixmp->pixelformat)) {
+			u32 is_10bit = pixmp->pixelformat ==
+				       V4L2_PIX_FMT_AM21C10;
+
+			pfmt[0].sizeimage = amvdec_amfbc_scatter_size(pixmp->width,
+								      pixmp->height,
+								      is_10bit);
+			pfmt[0].bytesperline = ALIGN(pixmp->width, 64);
+			pixmp->num_planes = 1;
 		}
 	}
 
@@ -601,13 +633,37 @@ static int vdec_s_fmt(struct file *file, void *fh, struct v4l2_format *f)
 	const struct amvdec_format *fmt_out;
 	struct v4l2_pix_format_mplane orig_pixmp;
 	struct v4l2_format format;
+	u32 old_width;
+	u32 old_height;
 	u32 pixfmt_out = 0, pixfmt_cap = 0;
 
+	mutex_lock(&sess->lock);
+
+	if (f->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
+		if (vb2_is_busy(v4l2_m2m_get_src_vq(sess->m2m_ctx)) ||
+		    vb2_is_busy(v4l2_m2m_get_dst_vq(sess->m2m_ctx))) {
+			mutex_unlock(&sess->lock);
+			return -EBUSY;
+		}
+	} else if (f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
+		if (vb2_is_busy(v4l2_m2m_get_dst_vq(sess->m2m_ctx))) {
+			mutex_unlock(&sess->lock);
+			return -EBUSY;
+		}
+	} else {
+		mutex_unlock(&sess->lock);
+		return -EINVAL;
+	}
+
+	old_width = sess->width;
+	old_height = sess->height;
 	orig_pixmp = *pixmp;
 
 	fmt_out = vdec_try_fmt_common(sess, num_formats, f);
-	if (!fmt_out)
+	if (!fmt_out) {
+		mutex_unlock(&sess->lock);
 		return -EINVAL;
+	}
 
 	if (f->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
 		pixfmt_out = pixmp->pixelformat;
@@ -633,6 +689,7 @@ static int vdec_s_fmt(struct file *file, void *fh, struct v4l2_format *f)
 		sess->quantization = pixmp->quantization;
 		sess->xfer_func = pixmp->xfer_func;
 		sess->src_buffer_size = pixmp->plane_fmt[0].sizeimage;
+		sess->bitdepth = 0;
 	}
 
 	memset(&format, 0, sizeof(format));
@@ -645,12 +702,22 @@ static int vdec_s_fmt(struct file *file, void *fh, struct v4l2_format *f)
 
 	sess->width = format.fmt.pix_mp.width;
 	sess->height = format.fmt.pix_mp.height;
+	if (sess->width != old_width || sess->height != old_height) {
+		sess->compose.left = 0;
+		sess->compose.top = 0;
+		sess->compose.width = sess->width;
+		sess->compose.height = sess->height;
+	}
 
-	if (f->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE)
+	if (f->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
 		sess->fmt_out = fmt_out;
-	else if (f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
+		if (!vdec_supports_pixfmt_cap(fmt_out, sess->pixfmt_cap))
+			sess->pixfmt_cap = fmt_out->pixfmts_cap[0];
+	} else if (f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
 		sess->pixfmt_cap = format.fmt.pix_mp.pixelformat;
+	}
 
+	mutex_unlock(&sess->lock);
 	return 0;
 }
 
@@ -670,11 +737,25 @@ static int vdec_enum_fmt(struct file *file, void *fh, struct v4l2_fmtdesc *f)
 		f->pixelformat = fmt_out->pixfmt;
 		f->flags = fmt_out->flags;
 	} else if (f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
-		fmt_out = sess->fmt_out;
-		if (f->index >= 4 || !fmt_out->pixfmts_cap[f->index])
-			return -EINVAL;
+		unsigned int i, match = 0;
 
-		f->pixelformat = fmt_out->pixfmts_cap[f->index];
+		fmt_out = sess->fmt_out;
+		for (i = 0; i < ARRAY_SIZE(fmt_out->pixfmts_cap) &&
+		     fmt_out->pixfmts_cap[i]; i++) {
+			u32 pixfmt = fmt_out->pixfmts_cap[i];
+
+			if (!amvdec_pixfmt_matches_bitdepth(pixfmt,
+							    sess->bitdepth))
+				continue;
+
+			if (match == f->index) {
+				f->pixelformat = pixfmt;
+				return 0;
+			}
+			match++;
+		}
+
+		return -EINVAL;
 	} else {
 		return -EINVAL;
 	}
@@ -794,6 +875,33 @@ static int vdec_g_pixelaspect(struct file *file, void *fh, int type,
 	return 0;
 }
 
+static int vdec_g_selection(struct file *file, void *fh,
+			    struct v4l2_selection *s)
+{
+	struct amvdec_session *sess = file_to_amvdec_session(file);
+
+	if (s->type != V4L2_BUF_TYPE_VIDEO_CAPTURE)
+		return -EINVAL;
+
+	switch (s->target) {
+	case V4L2_SEL_TGT_COMPOSE_BOUNDS:
+	case V4L2_SEL_TGT_COMPOSE_PADDED:
+		s->r.left = 0;
+		s->r.top = 0;
+		s->r.width = sess->width;
+		s->r.height = sess->height;
+		break;
+	case V4L2_SEL_TGT_COMPOSE_DEFAULT:
+	case V4L2_SEL_TGT_COMPOSE:
+		s->r = sess->compose;
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	return 0;
+}
+
 static const struct v4l2_ioctl_ops vdec_ioctl_ops = {
 	.vidioc_querycap = vdec_querycap,
 	.vidioc_enum_fmt_vid_cap = vdec_enum_fmt,
@@ -819,6 +927,7 @@ static const struct v4l2_ioctl_ops vdec_ioctl_ops = {
 	.vidioc_try_decoder_cmd = v4l2_m2m_ioctl_try_decoder_cmd,
 	.vidioc_decoder_cmd = vdec_decoder_cmd,
 	.vidioc_g_pixelaspect = vdec_g_pixelaspect,
+	.vidioc_g_selection = vdec_g_selection,
 };
 
 static int m2m_queue_init(void *priv, struct vb2_queue *src_vq,
@@ -913,6 +1022,8 @@ static int vdec_open(struct file *file)
 	sess->fmt_out = &formats[0];
 	sess->width = 1280;
 	sess->height = 720;
+	sess->compose.width = sess->width;
+	sess->compose.height = sess->height;
 	sess->pixelaspect.numerator = 1;
 	sess->pixelaspect.denominator = 1;
 	sess->src_buffer_size = SZ_1M;
@@ -946,6 +1057,7 @@ static int vdec_close(struct file *file)
 
 	v4l2_m2m_ctx_release(sess->m2m_ctx);
 	v4l2_m2m_release(sess->m2m_dev);
+	cancel_work_sync(&sess->esparser_queue_work);
 	v4l2_fh_del(&sess->fh, file);
 	v4l2_fh_exit(&sess->fh);
 
