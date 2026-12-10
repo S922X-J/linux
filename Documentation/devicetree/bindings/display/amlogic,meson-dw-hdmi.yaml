@@ -104,7 +104,12 @@ properties:
     const: 0
 
   "#sound-dai-cells":
-    const: 0
+    description:
+      0 for the legacy single-DAI binding (I2S), or 1 to select between
+      I2S (cell 0) and S/PDIF (cell 1) audio inputs.
+    enum:
+      - 0
+      - 1
 
   sound-name-prefix: true
 
