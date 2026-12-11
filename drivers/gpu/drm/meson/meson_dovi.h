@@ -511,6 +511,7 @@ struct meson_dovi_ctx {
 	bool pending_disable;
 	bool lut_dirty;
 	u8 core1a_reconfig_cnt;
+	u8 core2a_reconfig_cnt;
 	bool core3_configured;
 	enum meson_dovi_core3_op_mode last_core3_op_mode;
 	u32 last_core3_w;
@@ -518,6 +519,7 @@ struct meson_dovi_ctx {
 	struct meson_dovi_dm_reg3 last_dm_reg3;
 	u32 prev_core3_md_words;
 	bool last_vd1_en;
+	bool last_osd1_en;
 	bool vsi_sent;
 	u8 last_vsi[32];
 	size_t last_vsi_len;
@@ -605,6 +607,7 @@ int meson_dovi_prepare_frame(struct meson_drm *priv,
 			     bool *needs_vsync);
 void meson_dovi_hw_commit_vsync(struct meson_drm *priv);
 bool meson_dovi_needs_vsync_rearm(struct meson_drm *priv);
+void meson_dovi_hw_disable(struct meson_drm *priv);
 #else
 static inline int meson_dovi_init(struct meson_drm *priv)
 {
@@ -647,6 +650,10 @@ static inline void meson_dovi_hw_commit_vsync(struct meson_drm *priv)
 static inline bool meson_dovi_needs_vsync_rearm(struct meson_drm *priv)
 {
 	return false;
+}
+
+static inline void meson_dovi_hw_disable(struct meson_drm *priv)
+{
 }
 #endif
 

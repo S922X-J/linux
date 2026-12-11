@@ -43,6 +43,15 @@ struct meson_crtc_state {
 
 #define to_meson_crtc_state(x) container_of(x, struct meson_crtc_state, base)
 
+enum meson_dovi_output_mode
+meson_crtc_get_dovi_mode(const struct drm_crtc_state *state)
+{
+	if (!IS_ENABLED(CONFIG_DRM_MESON_DOVI) || !state)
+		return MESON_DOVI_MODE_OFF;
+
+	return to_meson_crtc_state(state)->dovi_mode;
+}
+
 struct meson_crtc {
 	struct drm_crtc base;
 	struct drm_pending_vblank_event *event;
@@ -280,6 +289,15 @@ static void meson_g12a_crtc_atomic_disable(struct drm_crtc *crtc,
 
 	priv->viu.vd1_enabled = false;
 	priv->viu.vd1_commit = false;
+
+	if (priv->dovi) {
+		meson_dovi_hw_disable(priv);
+		if (priv->dovi->vsi_sent) {
+			meson_encoder_hdmi_update_vsi(priv, NULL, 0);
+			priv->dovi->vsi_sent = false;
+			priv->dovi->last_vsi_len = 0;
+		}
+	}
 
 	if (crtc->state->event && !crtc->state->active) {
 		spin_lock_irq(&crtc->dev->event_lock);
@@ -873,7 +891,7 @@ void meson_crtc_irq(struct meson_drm *priv)
 		drm_crtc_vblank_put(priv->crtc);
 		meson_crtc->event = NULL;
 	}
-	if (meson_crtc->dovi_vblank_ref) {
+	if (meson_crtc->dovi_vblank_ref && !meson_dovi_needs_vsync_rearm(priv)) {
 		meson_crtc->dovi_vblank_ref = false;
 		drm_crtc_vblank_put(priv->crtc);
 	}

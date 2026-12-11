@@ -17,6 +17,7 @@
 #include <linux/soc/amlogic/meson-canvas.h>
 
 #include <drm/clients/drm_client_setup.h>
+#include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
 #include <drm/drm_drv.h>
 #include <drm/drm_fbdev_dma.h>
@@ -59,8 +60,64 @@
  * - Powering Up HDMI controller and PHY
  */
 
+static bool meson_dovi_mode_needs_bus_reneg(enum meson_dovi_output_mode mode)
+{
+	return mode == MESON_DOVI_MODE_TV_LED ||
+	       mode == MESON_DOVI_MODE_LLDV_YUV422 ||
+	       mode == MESON_DOVI_MODE_LLDV_RGB444 ||
+	       mode == MESON_DOVI_MODE_HDR10;
+}
+
+static int meson_mode_config_atomic_check(struct drm_device *dev,
+					  struct drm_atomic_commit *state)
+{
+	int ret;
+
+	ret = drm_atomic_helper_check_modeset(dev, state);
+	if (ret)
+		return ret;
+
+	if (IS_ENABLED(CONFIG_DRM_MESON_DOVI)) {
+		struct drm_crtc *crtc;
+		struct drm_crtc_state *old_crtc_state, *new_crtc_state;
+		bool need_recheck = false;
+		int i;
+
+		for_each_oldnew_crtc_in_state(state, crtc, old_crtc_state,
+					      new_crtc_state, i) {
+			enum meson_dovi_output_mode old_m =
+				meson_crtc_get_dovi_mode(old_crtc_state);
+			enum meson_dovi_output_mode new_m =
+				meson_crtc_get_dovi_mode(new_crtc_state);
+
+			/*
+			 * Switching across Dolby Vision wire-format boundaries
+			 * must trigger a full modeset check so affected
+			 * connectors, HDMI bridges (bus format negotiation),
+			 * and planes are added to the atomic state.
+			 */
+			if (old_m != new_m &&
+			    (meson_dovi_mode_needs_bus_reneg(old_m) ||
+			     meson_dovi_mode_needs_bus_reneg(new_m)) &&
+			    (old_crtc_state->active ||
+			     new_crtc_state->active)) {
+				new_crtc_state->mode_changed = true;
+				need_recheck = true;
+			}
+		}
+
+		if (need_recheck) {
+			ret = drm_atomic_helper_check_modeset(dev, state);
+			if (ret)
+				return ret;
+		}
+	}
+
+	return drm_atomic_helper_check_planes(dev, state);
+}
+
 static const struct drm_mode_config_funcs meson_mode_config_funcs = {
-	.atomic_check        = drm_atomic_helper_check,
+	.atomic_check        = meson_mode_config_atomic_check,
 	.atomic_commit       = drm_atomic_helper_commit,
 	.fb_create           = drm_gem_fb_create,
 };

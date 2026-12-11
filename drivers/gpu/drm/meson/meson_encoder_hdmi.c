@@ -31,6 +31,7 @@
 #include <linux/media-bus-format.h>
 #include <linux/videodev2.h>
 
+#include "meson_crtc.h"
 #include "meson_dovi.h"
 #include "meson_drv.h"
 #include "meson_registers.h"
@@ -85,20 +86,31 @@ static bool meson_encoder_hdmi_fmt_is_420(u32 fmt)
 	       fmt == MEDIA_BUS_FMT_UYYVYY12_0_5X36;
 }
 
+static bool meson_encoder_hdmi_fmt_is_rgb(u32 fmt)
+{
+	return fmt == MEDIA_BUS_FMT_RGB888_1X24 ||
+	       fmt == MEDIA_BUS_FMT_RGB101010_1X30 ||
+	       fmt == MEDIA_BUS_FMT_RGB121212_1X36;
+}
+
 static bool meson_encoder_hdmi_fmt_is_422(u32 fmt)
 {
 	return fmt == MEDIA_BUS_FMT_UYVY8_1X16 ||
-	       fmt == MEDIA_BUS_FMT_UYVY10_1X20;
+	       fmt == MEDIA_BUS_FMT_UYVY10_1X20 ||
+	       fmt == MEDIA_BUS_FMT_UYVY12_1X24;
 }
 
 static unsigned int meson_encoder_hdmi_fmt_depth(u32 fmt)
 {
 	switch (fmt) {
+	case MEDIA_BUS_FMT_RGB101010_1X30:
 	case MEDIA_BUS_FMT_YUV10_1X30:
 	case MEDIA_BUS_FMT_UYVY10_1X20:
 	case MEDIA_BUS_FMT_UYYVYY10_0_5X30:
 		return 10;
+	case MEDIA_BUS_FMT_RGB121212_1X36:
 	case MEDIA_BUS_FMT_YUV12_1X36:
+	case MEDIA_BUS_FMT_UYVY12_1X24:
 	case MEDIA_BUS_FMT_UYYVYY12_0_5X36:
 		return 12;
 	default:
@@ -317,6 +329,15 @@ static void meson_encoder_hdmi_atomic_enable(struct drm_bridge *bridge,
 		fmt = 0;
 
 	if (meson_vpu_is_compatible(priv, VPU_COMPATIBLE_G12A)) {
+		/*
+		 * Deep color (>8b) bypasses 12->10 rounding and 10->8 dithering
+		 * and moves sync flags to VPU_HDMI_DITH_CNTL[3:2]. 8-bit TV-LED
+		 * Dolby Vision stays on the 8-bit path (VPU_HDMI_DITH_CNTL
+		 * BIT(4)=1, VPU_HDMI_FMT_CTRL BIT(10)=1, VPU_HDMI_SETTING
+		 * sync flags intact) because Core 3 OPMODE=5 places each 8-bit
+		 * tunnel byte in bits [11:4] with [3:0]=0, making rounding and
+		 * 2x2 dither an identity shift onto 8-bit TX_INVID0 pins.
+		 */
 		if (depth > 8) {
 			writel_relaxed(fmt | (2 << 2),
 				       priv->io_base + _REG(VPU_HDMI_FMT_CTRL));
@@ -359,6 +380,9 @@ static void meson_encoder_hdmi_atomic_disable(struct drm_bridge *bridge,
 }
 
 static const u32 meson_encoder_hdmi_out_bus_fmts[] = {
+	MEDIA_BUS_FMT_RGB888_1X24,
+	MEDIA_BUS_FMT_RGB101010_1X30,
+	MEDIA_BUS_FMT_RGB121212_1X36,
 	MEDIA_BUS_FMT_YUV8_1X24,
 	MEDIA_BUS_FMT_UYVY8_1X16,
 	MEDIA_BUS_FMT_UYYVYY8_0_5X24,
@@ -366,6 +390,7 @@ static const u32 meson_encoder_hdmi_out_bus_fmts[] = {
 	MEDIA_BUS_FMT_UYVY10_1X20,
 	MEDIA_BUS_FMT_UYYVYY10_0_5X30,
 	MEDIA_BUS_FMT_YUV12_1X36,
+	MEDIA_BUS_FMT_UYVY12_1X24,
 	MEDIA_BUS_FMT_UYYVYY12_0_5X36,
 };
 
@@ -378,14 +403,31 @@ meson_encoder_hdmi_get_inp_bus_fmts(struct drm_bridge *bridge,
 					unsigned int *num_input_fmts)
 {
 	struct meson_encoder_hdmi *encoder_hdmi = bridge_to_meson_encoder_hdmi(bridge);
+	enum meson_dovi_output_mode dovi_mode = meson_crtc_get_dovi_mode(crtc_state);
 	u32 *input_fmts = NULL;
 	int i;
 
 	*num_input_fmts = 0;
 
-	if (meson_encoder_hdmi_fmt_is_422(output_fmt) &&
-	    meson_encoder_hdmi_fmt_depth(output_fmt) > 8 && !deep_422)
-		return NULL;
+	if (dovi_mode == MESON_DOVI_MODE_TV_LED) {
+		/* TV-LED RGB tunnel requires 8-bit RGB 4:4:4 with zero CSC */
+		if (output_fmt != MEDIA_BUS_FMT_RGB888_1X24)
+			return NULL;
+	} else if (dovi_mode == MESON_DOVI_MODE_LLDV_YUV422) {
+		/* HDMI 2.0 LLDV standard transport is 12-bit YCbCr 4:2:2 */
+		if (output_fmt != MEDIA_BUS_FMT_UYVY12_1X24)
+			return NULL;
+	} else if (dovi_mode == MESON_DOVI_MODE_LLDV_RGB444) {
+		if (!meson_encoder_hdmi_fmt_is_rgb(output_fmt))
+			return NULL;
+	} else {
+		/* Preserve existing YUV-only VPU output for non-DV modes */
+		if (meson_encoder_hdmi_fmt_is_rgb(output_fmt))
+			return NULL;
+		if (meson_encoder_hdmi_fmt_is_422(output_fmt) &&
+		    meson_encoder_hdmi_fmt_depth(output_fmt) > 8 && !deep_422)
+			return NULL;
+	}
 
 	if (meson_encoder_hdmi_fmt_depth(output_fmt) > 8 &&
 	    !meson_vpu_is_compatible(encoder_hdmi->priv, VPU_COMPATIBLE_G12A) &&
@@ -735,4 +777,29 @@ void meson_encoder_hdmi_remove(struct meson_drm *priv)
 		meson_encoder_hdmi = priv->encoders[MESON_ENC_HDMI];
 		drm_bridge_remove(&meson_encoder_hdmi->bridge);
 	}
+}
+
+void meson_encoder_hdmi_update_dovi_hdr(struct meson_drm *priv,
+					const u8 *hdr_if, size_t len)
+{
+	struct meson_encoder_hdmi *encoder_hdmi = priv->encoders[MESON_ENC_HDMI];
+	struct drm_bridge *next_bridge;
+
+	if (!encoder_hdmi || !encoder_hdmi->connector)
+		return;
+
+	next_bridge = encoder_hdmi->bridge.next_bridge;
+	if (!next_bridge || !(next_bridge->ops & DRM_BRIDGE_OP_HDMI_HDR_DRM_INFOFRAME))
+		return;
+
+	/* Never override userspace-provided connector HDR_OUTPUT_METADATA */
+	if (encoder_hdmi->connector->state &&
+	    encoder_hdmi->connector->state->hdr_output_metadata)
+		return;
+
+	if (hdr_if && len == HDMI_INFOFRAME_SIZE(DRM))
+		next_bridge->funcs->hdmi_write_hdr_drm_infoframe(next_bridge,
+								 hdr_if, len);
+	else
+		next_bridge->funcs->hdmi_clear_hdr_drm_infoframe(next_bridge);
 }

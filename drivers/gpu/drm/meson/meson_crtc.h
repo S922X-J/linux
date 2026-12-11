@@ -11,9 +11,14 @@
 #ifndef __MESON_CRTC_H
 #define __MESON_CRTC_H
 
+#include "meson_dovi.h"
 #include "meson_drv.h"
 
+struct drm_crtc_state;
+
 int meson_crtc_create(struct meson_drm *priv);
+enum meson_dovi_output_mode
+meson_crtc_get_dovi_mode(const struct drm_crtc_state *state);
 
 void meson_crtc_irq(struct meson_drm *priv);
 
