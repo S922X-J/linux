@@ -28,3 +28,12 @@ config DRM_MESON_DW_MIPI_DSI
 	default y if DRM_MESON
 	select DRM_DW_MIPI_DSI
 	select GENERIC_PHY_MIPI_DPHY
+
+config DRM_MESON_DOVI
+	bool "Clean-room Dolby Vision RPU and G12A/G12B core support"
+	depends on DRM_MESON
+	help
+	  Enable clean-room Dolby Vision RPU bitstream parsing, metadata
+	  synthesis, and Amlogic G12A/G12B Core 1A/2A/3 programming in
+	  the Meson DRM driver. Remains bypassed until activated via DRM
+	  properties.

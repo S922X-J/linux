@@ -16,6 +16,7 @@ struct drm_device;
 struct drm_plane;
 struct meson_drm;
 struct meson_afbcd_ops;
+struct meson_dovi_ctx;
 
 enum vpu_compatible {
 	VPU_COMPATIBLE_GXBB = 0,
@@ -174,6 +175,8 @@ struct meson_drm {
 		u64 modifier;
 		u32 format;
 	} afbcd;
+
+	struct meson_dovi_ctx *dovi;
 };
 
 static inline int meson_vpu_is_compatible(struct meson_drm *priv,
