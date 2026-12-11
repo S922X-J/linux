@@ -53,11 +53,16 @@ struct meson_drm {
 	u8 canvas_id_vd1_0;
 	u8 canvas_id_vd1_1;
 	u8 canvas_id_vd1_2;
+	bool has_vd2_canvas;
+	u8 canvas_id_vd2_0;
+	u8 canvas_id_vd2_1;
+	u8 canvas_id_vd2_2;
 
 	struct drm_device *drm;
 	struct drm_crtc *crtc;
 	struct drm_plane *primary_plane;
 	struct drm_plane *overlay_plane;
+	struct drm_plane *vd2_plane;
 	void *encoders[MESON_ENC_LAST];
 
 	const struct meson_drm_soc_limits *limits;
@@ -155,6 +160,30 @@ struct meson_drm {
 		uint32_t vpp_hsc_phase_ctrl;
 		uint32_t vpp_blend_vd2_h_start_end;
 		uint32_t vpp_blend_vd2_v_start_end;
+
+		bool vd2_enabled;
+		bool vd2_commit;
+		unsigned int vd2_planes;
+		u32 vd2_width;
+		u32 vd2_height;
+		u32 vd2_if0_gen_reg;
+		u32 vd2_if0_gen_reg2;
+		u32 vd2_if0_canvas0;
+		u32 vd2_if0_luma_x0;
+		u32 vd2_if0_luma_y0;
+		u32 vd2_if0_chroma_x0;
+		u32 vd2_if0_chroma_y0;
+		u32 viu_vd2_fmt_ctrl;
+		u32 viu_vd2_fmt_w;
+		u32 vd2_addr0;
+		u32 vd2_addr1;
+		u32 vd2_addr2;
+		u32 vd2_stride0;
+		u32 vd2_stride1;
+		u32 vd2_stride2;
+		u32 vd2_height0;
+		u32 vd2_height1;
+		u32 vd2_height2;
 	} viu;
 
 	struct {

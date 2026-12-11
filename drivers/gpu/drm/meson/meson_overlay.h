@@ -10,5 +10,6 @@
 #include "meson_drv.h"
 
 int meson_overlay_create(struct meson_drm *priv);
+int meson_overlay_vd2_create(struct meson_drm *priv);
 
 #endif /* __MESON_OVERLAY_H */

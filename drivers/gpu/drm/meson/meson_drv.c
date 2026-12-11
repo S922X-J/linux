@@ -318,6 +318,25 @@ static int meson_drv_bind_master(struct device *dev, bool has_components)
 	if (ret)
 		goto free_canvas_vd1_1;
 
+	if (IS_ENABLED(CONFIG_DRM_MESON_DOVI) &&
+	    meson_vpu_is_compatible(priv, VPU_COMPATIBLE_G12A)) {
+		ret = meson_canvas_alloc(priv->canvas, &priv->canvas_id_vd2_0);
+		if (ret)
+			goto free_canvas_vd1_2;
+		ret = meson_canvas_alloc(priv->canvas, &priv->canvas_id_vd2_1);
+		if (ret) {
+			meson_canvas_free(priv->canvas, priv->canvas_id_vd2_0);
+			goto free_canvas_vd1_2;
+		}
+		ret = meson_canvas_alloc(priv->canvas, &priv->canvas_id_vd2_2);
+		if (ret) {
+			meson_canvas_free(priv->canvas, priv->canvas_id_vd2_1);
+			meson_canvas_free(priv->canvas, priv->canvas_id_vd2_0);
+			goto free_canvas_vd1_2;
+		}
+		priv->has_vd2_canvas = true;
+	}
+
 	priv->vsync_irq = platform_get_irq(pdev, 0);
 
 	ret = drm_vblank_init(drm, 1);
@@ -394,6 +413,12 @@ static int meson_drv_bind_master(struct device *dev, bool has_components)
 	if (ret)
 		goto exit_afbcd;
 
+	if (priv->has_vd2_canvas) {
+		ret = meson_overlay_vd2_create(priv);
+		if (ret)
+			goto exit_afbcd;
+	}
+
 	ret = meson_dovi_init(priv);
 	if (ret)
 		goto exit_afbcd;
@@ -428,6 +453,11 @@ exit_afbcd:
 	if (priv->afbcd.ops)
 		priv->afbcd.ops->exit(priv);
 free_canvas_vd1_2:
+	if (priv->has_vd2_canvas) {
+		meson_canvas_free(priv->canvas, priv->canvas_id_vd2_2);
+		meson_canvas_free(priv->canvas, priv->canvas_id_vd2_1);
+		meson_canvas_free(priv->canvas, priv->canvas_id_vd2_0);
+	}
 	meson_canvas_free(priv->canvas, priv->canvas_id_vd1_2);
 free_canvas_vd1_1:
 	meson_canvas_free(priv->canvas, priv->canvas_id_vd1_1);
@@ -469,6 +499,11 @@ static void meson_drv_unbind(struct device *dev)
 	drm_kms_helper_poll_fini(drm);
 	drm_atomic_helper_shutdown(drm);
 	free_irq(priv->vsync_irq, drm);
+	if (priv->canvas && priv->has_vd2_canvas) {
+		meson_canvas_free(priv->canvas, priv->canvas_id_vd2_0);
+		meson_canvas_free(priv->canvas, priv->canvas_id_vd2_1);
+		meson_canvas_free(priv->canvas, priv->canvas_id_vd2_2);
+	}
 	drm_dev_put(drm);
 
 	meson_encoder_dsi_remove(priv);
