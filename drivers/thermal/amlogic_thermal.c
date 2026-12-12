@@ -37,13 +37,23 @@
 	#define TSENSOR_CFG_REG1_OUT_CTL	BIT(6)
 	#define TSENSOR_CFG_REG1_FILTER_EN	BIT(5)
 	#define TSENSOR_CFG_REG1_DEM_EN		BIT(3)
-	#define TSENSOR_CFG_REG1_CH_SEL		GENMASK(1, 0)
+	#define TSENSOR_CFG_REG1_CH_SEL_MASK	GENMASK(2, 0)
+	#define TSENSOR_CFG_REG1_CH_SEL_BJT	0x3
+	#define TSENSOR_CFG_REG1_MASK		\
+		(TSENSOR_CFG_REG1_RSET_VBG |	\
+		 TSENSOR_CFG_REG1_RSET_ADC |	\
+		 TSENSOR_CFG_REG1_FILTER_EN |	\
+		 TSENSOR_CFG_REG1_VCM_EN |	\
+		 TSENSOR_CFG_REG1_VBG_EN |	\
+		 TSENSOR_CFG_REG1_DEM_EN |	\
+		 TSENSOR_CFG_REG1_CH_SEL_MASK)
 	#define TSENSOR_CFG_REG1_ENABLE		\
 		(TSENSOR_CFG_REG1_FILTER_EN |	\
 		 TSENSOR_CFG_REG1_VCM_EN |	\
 		 TSENSOR_CFG_REG1_VBG_EN |	\
 		 TSENSOR_CFG_REG1_DEM_EN |	\
-		 TSENSOR_CFG_REG1_CH_SEL)
+		 FIELD_PREP(TSENSOR_CFG_REG1_CH_SEL_MASK,	\
+			    TSENSOR_CFG_REG1_CH_SEL_BJT))
 
 #define TSENSOR_STAT0			0x40
 
@@ -147,7 +157,7 @@ static int amlogic_thermal_enable(struct amlogic_thermal *data)
 		return ret;
 
 	regmap_update_bits(data->regmap, TSENSOR_CFG_REG1,
-			   TSENSOR_CFG_REG1_ENABLE, TSENSOR_CFG_REG1_ENABLE);
+			   TSENSOR_CFG_REG1_MASK, TSENSOR_CFG_REG1_ENABLE);
 
 	return 0;
 }
@@ -155,7 +165,7 @@ static int amlogic_thermal_enable(struct amlogic_thermal *data)
 static void amlogic_thermal_disable(struct amlogic_thermal *data)
 {
 	regmap_update_bits(data->regmap, TSENSOR_CFG_REG1,
-			   TSENSOR_CFG_REG1_ENABLE, 0);
+			   TSENSOR_CFG_REG1_MASK, 0);
 	clk_disable_unprepare(data->clk);
 }
 
