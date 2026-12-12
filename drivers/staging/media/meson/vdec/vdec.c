@@ -13,6 +13,7 @@
 #include <linux/slab.h>
 #include <linux/interrupt.h>
 #include <linux/kthread.h>
+#include <linux/soc/amlogic/meson-vdec-sideband.h>
 #include <media/v4l2-ioctl.h>
 #include <media/v4l2-event.h>
 #include <media/v4l2-ctrls.h>
@@ -36,10 +37,10 @@ struct dummy_buf {
 #define AMVDEC_MAX_HEVC_SESSIONS	4
 #define AMVDEC_RUN_TIMEOUT_MS		2000
 
-static bool hevc_multi;
+static bool hevc_multi = true;
 module_param(hevc_multi, bool, 0644);
 MODULE_PARM_DESC(hevc_multi,
-		 "Enable time-sliced multi-instance frame-based HEVC decoding (default: false)");
+		 "Enable time-sliced multi-instance frame-based HEVC decoding (default: true on G12A+)");
 
 static bool vdec_use_hevc_multi(struct amvdec_session *sess)
 {
@@ -48,11 +49,8 @@ static bool vdec_use_hevc_multi(struct amvdec_session *sess)
 	    !sess->fmt_out->codec_ops->run)
 		return false;
 
-	if (sess->core->platform->revision < VDEC_REVISION_G12A) {
-		dev_warn_once(sess->core->dev,
-			      "hevc_multi requires G12A or newer; falling back to single-instance\n");
+	if (sess->core->platform->revision < VDEC_REVISION_G12A)
 		return false;
-	}
 
 	return true;
 }
@@ -196,6 +194,9 @@ static bool vdec_multi_needs_drain(struct amvdec_session *sess)
 {
 	enum amvdec_status status = READ_ONCE(sess->status);
 
+	if (sess->is_internal_el)
+		return false;
+
 	if (!READ_ONCE(sess->should_stop) || sess->stopping)
 		return false;
 
@@ -210,7 +211,10 @@ static bool vdec_multi_needs_drain(struct amvdec_session *sess)
 
 	if (v4l2_m2m_num_src_bufs_ready(sess->m2m_ctx) ||
 	    READ_ONCE(sess->cur_src_buf) ||
-	    READ_ONCE(sess->held_src_buf))
+	    READ_ONCE(sess->held_src_buf) ||
+	    amvdec_el_is_pending(sess) ||
+	    (READ_ONCE(sess->el_sess) &&
+	     sess->core->running_sess == READ_ONCE(sess->el_sess)))
 		return false;
 
 	return true;
@@ -329,7 +333,7 @@ static void vdec_run_timeout_work(struct work_struct *work)
 	if (sess->fmt_out && sess->fmt_out->codec_ops->timeout)
 		sess->fmt_out->codec_ops->timeout(sess);
 
-	if (READ_ONCE(sess->cur_src_buf)) {
+	if (!sess->is_internal_el && READ_ONCE(sess->cur_src_buf)) {
 		struct vb2_v4l2_buffer *src_buf = READ_ONCE(sess->cur_src_buf);
 
 		WRITE_ONCE(sess->cur_src_buf, NULL);
@@ -405,6 +409,87 @@ static void vdec_multi_session_quiesce(struct amvdec_session *sess)
 		wake_up_all(&core->sched_wq);
 		schedule_work(&core->sched_work);
 	}
+}
+
+struct amvdec_session *
+amvdec_multi_create_internal(struct amvdec_session *bl_sess)
+{
+	struct amvdec_core *core = bl_sess->core;
+	struct amvdec_session *el_sess;
+	unsigned long flags;
+	int ret;
+
+	el_sess = kzalloc_obj(*el_sess, GFP_KERNEL);
+	if (!el_sess)
+		return ERR_PTR(-ENOMEM);
+
+	el_sess->core = core;
+	el_sess->fmt_out = bl_sess->fmt_out;
+	el_sess->pixfmt_cap = V4L2_PIX_FMT_AM21C10;
+	el_sess->width = 1920;
+	el_sess->height = 1080;
+	el_sess->bitdepth = 10;
+	el_sess->multi_instance = true;
+	el_sess->is_internal_el = true;
+	el_sess->bl_sess = bl_sess;
+	atomic_set(&el_sess->el_inflight, 0);
+	mutex_init(&el_sess->lock);
+	INIT_LIST_HEAD(&el_sess->bufs_recycle);
+	mutex_init(&el_sess->bufs_recycle_lock);
+	INIT_LIST_HEAD(&el_sess->timestamps);
+	spin_lock_init(&el_sess->ts_spinlock);
+	INIT_LIST_HEAD(&el_sess->sched_node);
+
+	mutex_lock(&core->hevc_power_lock);
+	if (core->cur_sess ||
+	    core->active_multi_sessions >= AMVDEC_MAX_HEVC_SESSIONS) {
+		mutex_unlock(&core->hevc_power_lock);
+		kfree(el_sess);
+		return ERR_PTR(-EBUSY);
+	}
+
+	ret = vdec_hevc_multi_start(el_sess);
+	if (ret) {
+		mutex_unlock(&core->hevc_power_lock);
+		kfree(el_sess);
+		return ERR_PTR(ret);
+	}
+
+	core->active_multi_sessions++;
+	WRITE_ONCE(el_sess->status, STATUS_INIT);
+
+	spin_lock_irqsave(&core->sched_lock, flags);
+	list_add_tail(&el_sess->sched_node, &core->active_sessions);
+	el_sess->in_sched_list = true;
+	spin_unlock_irqrestore(&core->sched_lock, flags);
+
+	mutex_unlock(&core->hevc_power_lock);
+
+	schedule_work(&core->sched_work);
+	return el_sess;
+}
+
+void amvdec_multi_destroy_internal(struct amvdec_session *el_sess)
+{
+	struct amvdec_core *core;
+
+	if (!el_sess)
+		return;
+
+	core = el_sess->core;
+	vdec_multi_session_quiesce(el_sess);
+
+	mutex_lock(&core->hevc_power_lock);
+	vdec_hevc_multi_stop(el_sess);
+	if (core->active_multi_sessions > 0)
+		core->active_multi_sessions--;
+	mutex_unlock(&core->hevc_power_lock);
+
+	kfree(el_sess->priv);
+	el_sess->priv = NULL;
+	WRITE_ONCE(el_sess->status, STATUS_STOPPED);
+	wake_up_all(&core->sched_wq);
+	kfree(el_sess);
 }
 
 static void vdec_m2m_device_run(void *priv)
@@ -553,6 +638,10 @@ static void vdec_vb2_buf_queue(struct vb2_buffer *vb)
 
 	v4l2_m2m_buf_queue(m2m_ctx, vbuf);
 	if (!V4L2_TYPE_IS_OUTPUT(vb->type)) {
+		dma_addr_t paddr = vb2_dma_contig_plane_dma_addr(vb, 0);
+
+		if (paddr)
+			meson_vdec_sideband_evict(paddr);
 		/* Order CAPTURE queue insertion before sequence increment */
 		smp_mb__before_atomic();
 		atomic_inc(&sess->dst_qbuf_seq);
@@ -801,6 +890,11 @@ static void vdec_stop_streaming(struct vb2_queue *q)
 		     (q->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE ||
 		      !sess->streamon_out || !sess->streamon_cap))) {
 			vdec_multi_session_quiesce(sess);
+			if (sess->el_sess) {
+				amvdec_multi_destroy_internal(sess->el_sess);
+				sess->el_sess = NULL;
+			}
+			meson_vdec_sideband_evict_session(sess);
 
 			if (READ_ONCE(sess->cur_src_buf)) {
 				v4l2_m2m_buf_done(READ_ONCE(sess->cur_src_buf),
@@ -844,6 +938,7 @@ static void vdec_stop_streaming(struct vb2_queue *q)
 		core->cur_sess = NULL;
 		spin_unlock_irqrestore(&core->sched_lock, flags);
 		mutex_unlock(&core->hevc_power_lock);
+		meson_vdec_sideband_evict_session(sess);
 
 		vdec_free_canvas(sess);
 		dma_free_coherent(sess->core->dev, sess->vififo_size,
@@ -876,6 +971,8 @@ static void vdec_stop_streaming(struct vb2_queue *q)
 		/* Drain remaining refs if was still running */
 		if (sess->status >= STATUS_RUNNING && codec_ops->drain)
 			codec_ops->drain(sess);
+
+		meson_vdec_sideband_evict_session(sess);
 
 		while ((buf = v4l2_m2m_dst_buf_remove(sess->m2m_ctx)))
 			v4l2_m2m_buf_done(buf, VB2_BUF_STATE_ERROR);

@@ -78,6 +78,11 @@ int codec_hevc_setup_buffers(struct amvdec_session *sess,
 			     struct codec_hevc_common *comm,
 			     int is_10bit);
 
+void codec_hevc_fill_mmu_map_paddr(struct amvdec_session *sess,
+				   struct codec_hevc_common *comm,
+				   u32 buf_idx, dma_addr_t paddr,
+				   u32 is_10bit);
+
 void codec_hevc_fill_mmu_map(struct amvdec_session *sess,
 			     struct codec_hevc_common *comm,
 			     struct vb2_buffer *vb,

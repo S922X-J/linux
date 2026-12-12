@@ -277,6 +277,10 @@ enum amvdec_status {
  * @dst_qbuf_seq: sequence counter incremented when a CAPTURE buffer is queued
  * @eos_sent: true once V4L2_EVENT_EOS has been queued for this stream
  * @need_last_buf: true when EOS occurred with no CAPTURE buffer ready for LAST
+ * @is_internal_el: true for an internal Dolby Vision FEL enhancement-layer session
+ * @el_sess: companion internal EL session owned by this base-layer session
+ * @bl_sess: parent base-layer session for an internal EL session
+ * @el_inflight: queued/in-flight AUs pending completion on an internal EL session
  * @status: current decoding status
  * @priv: codec private data
  */
@@ -343,6 +347,10 @@ struct amvdec_session {
 	atomic_t dst_qbuf_seq;
 	bool eos_sent;
 	bool need_last_buf;
+	bool is_internal_el;
+	struct amvdec_session *el_sess;
+	struct amvdec_session *bl_sess;
+	atomic_t el_inflight;
 
 	enum amvdec_status status;
 	void *priv;
@@ -373,7 +381,20 @@ static inline bool amvdec_pixfmt_matches_bitdepth(u32 pixfmt, u32 bitdepth)
 	}
 }
 
+static inline bool amvdec_el_is_pending(struct amvdec_session *sess)
+{
+	struct amvdec_session *el = READ_ONCE(sess->el_sess);
+
+	if (!el || READ_ONCE(el->status) == STATUS_STOPPED)
+		return false;
+
+	return atomic_read(&el->el_inflight) > 0;
+}
+
 u32 amvdec_get_output_size(struct amvdec_session *sess);
 void amvdec_multi_run_done(struct amvdec_session *sess);
+struct amvdec_session *
+amvdec_multi_create_internal(struct amvdec_session *bl_sess);
+void amvdec_multi_destroy_internal(struct amvdec_session *el_sess);
 
 #endif

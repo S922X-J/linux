@@ -383,10 +383,10 @@ int codec_hevc_setup_buffers(struct amvdec_session *sess,
 }
 EXPORT_SYMBOL_GPL(codec_hevc_setup_buffers);
 
-void codec_hevc_fill_mmu_map(struct amvdec_session *sess,
-			     struct codec_hevc_common *comm,
-			     struct vb2_buffer *vb,
-			     u32 is_10bit)
+void codec_hevc_fill_mmu_map_paddr(struct amvdec_session *sess,
+				   struct codec_hevc_common *comm,
+				   u32 buf_idx, dma_addr_t paddr,
+				   u32 is_10bit)
 {
 	u32 size;
 	u32 nb_pages;
@@ -394,18 +394,17 @@ void codec_hevc_fill_mmu_map(struct amvdec_session *sess,
 	u32 first_page;
 	u32 i;
 
-	if (!mmu_map || vb->index >= MAX_REF_PIC_NUM)
+	if (!mmu_map || buf_idx >= MAX_REF_PIC_NUM)
 		return;
 
 	if (codec_hevc_use_downsample(sess->pixfmt_cap, is_10bit)) {
-		if (!comm->fbc_buffer_vaddr[vb->index])
+		if (!comm->fbc_buffer_vaddr[buf_idx])
 			return;
 
 		size = comm->fbc_buffer_size;
-		first_page = comm->fbc_buffer_paddr[vb->index] >> 12;
+		first_page = comm->fbc_buffer_paddr[buf_idx] >> 12;
 	} else {
-		dma_addr_t body_paddr = vb2_dma_contig_plane_dma_addr(vb, 0) +
-					MMU_COMPRESS_HEADER_SIZE;
+		dma_addr_t body_paddr = paddr + MMU_COMPRESS_HEADER_SIZE;
 
 		size = amvdec_amfbc_body_size(sess->width, sess->height,
 					      is_10bit, 1);
@@ -417,5 +416,16 @@ void codec_hevc_fill_mmu_map(struct amvdec_session *sess,
 	for (i = 0; i < nb_pages; ++i)
 		mmu_map[i] = first_page + i;
 	dma_wmb();
+}
+EXPORT_SYMBOL_GPL(codec_hevc_fill_mmu_map_paddr);
+
+void codec_hevc_fill_mmu_map(struct amvdec_session *sess,
+			     struct codec_hevc_common *comm,
+			     struct vb2_buffer *vb,
+			     u32 is_10bit)
+{
+	codec_hevc_fill_mmu_map_paddr(sess, comm, vb->index,
+				      vb2_dma_contig_plane_dma_addr(vb, 0),
+				      is_10bit);
 }
 EXPORT_SYMBOL_GPL(codec_hevc_fill_mmu_map);
