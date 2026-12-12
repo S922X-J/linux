@@ -7,11 +7,13 @@
 #include <asm/arch_timer.h>
 #endif
 
+#include <linux/dma-fence-chain.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/pagemap.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
+#include <linux/uaccess.h>
 #include <drm/panfrost_drm.h>
 #include <drm/drm_debugfs.h>
 #include <drm/drm_drv.h>
@@ -128,7 +130,8 @@ static int panfrost_ioctl_get_param(struct drm_device *ddev, void *data, struct 
 
 #define PANFROST_BO_FLAGS	(PANFROST_BO_NOEXEC | \
 				 PANFROST_BO_HEAP | \
-				 PANFROST_BO_WB_MMAP)
+				 PANFROST_BO_WB_MMAP | \
+				 PANFROST_BO_CONTIG)
 
 static int panfrost_ioctl_create_bo(struct drm_device *dev, void *data,
 		struct drm_file *file)
@@ -284,12 +287,222 @@ fail:
 	return ret;
 }
 
+#define PANFROST_SYNC_OP_VALID_FLAGS	(DRM_PANFROST_SYNC_OP_HANDLE_TYPE_MASK | \
+					 DRM_PANFROST_SYNC_OP_SIGNAL)
+
+struct panfrost_sync_signal {
+	struct drm_syncobj *syncobj;
+	struct dma_fence_chain *chain;
+	u64 point;
+};
+
+static bool panfrost_sync_op_is_signal(const struct drm_panfrost_sync_op *op)
+{
+	return !!(op->flags & DRM_PANFROST_SYNC_OP_SIGNAL);
+}
+
+static int panfrost_check_sync_op(const struct drm_panfrost_sync_op *op)
+{
+	u32 handle_type;
+
+	if (op->flags & ~PANFROST_SYNC_OP_VALID_FLAGS)
+		return -EINVAL;
+
+	handle_type = op->flags & DRM_PANFROST_SYNC_OP_HANDLE_TYPE_MASK;
+	if (handle_type != DRM_PANFROST_SYNC_OP_HANDLE_TYPE_SYNCOBJ &&
+	    handle_type != DRM_PANFROST_SYNC_OP_HANDLE_TYPE_TIMELINE_SYNCOBJ)
+		return -EINVAL;
+
+	if (handle_type == DRM_PANFROST_SYNC_OP_HANDLE_TYPE_SYNCOBJ &&
+	    op->timeline_value != 0)
+		return -EINVAL;
+
+	if (handle_type == DRM_PANFROST_SYNC_OP_HANDLE_TYPE_TIMELINE_SYNCOBJ &&
+	    panfrost_sync_op_is_signal(op) && op->timeline_value == 0)
+		return -EINVAL;
+
+	return 0;
+}
+
+static int
+panfrost_copy_sync_ops(const struct drm_panfrost_submit *args,
+		       struct drm_panfrost_sync_op **out_ops)
+{
+	struct drm_panfrost_sync_op *ops;
+	int ret = 0;
+
+	*out_ops = NULL;
+	if (!args->sync_count)
+		return 0;
+
+	if (!args->syncs || args->sync_stride < sizeof(*ops))
+		return -EINVAL;
+
+	ops = kvmalloc_array(args->sync_count, sizeof(*ops), GFP_KERNEL);
+	if (!ops)
+		return -ENOMEM;
+
+	if (args->sync_stride == sizeof(*ops)) {
+		if (copy_from_user(ops, u64_to_user_ptr(args->syncs),
+				   (unsigned long)sizeof(*ops) * args->sync_count))
+			ret = -EFAULT;
+	} else {
+		void __user *in_ptr = u64_to_user_ptr(args->syncs);
+		u32 i;
+
+		for (i = 0; i < args->sync_count; i++) {
+			ret = copy_struct_from_user(&ops[i], sizeof(*ops),
+						    in_ptr, args->sync_stride);
+			if (ret)
+				break;
+			in_ptr += args->sync_stride;
+		}
+	}
+
+	if (ret) {
+		kvfree(ops);
+		return ret;
+	}
+
+	*out_ops = ops;
+	return 0;
+}
+
+static void
+panfrost_free_sync_signals(struct panfrost_sync_signal *signals,
+			   u32 signal_count)
+{
+	u32 i;
+
+	if (!signals)
+		return;
+
+	for (i = 0; i < signal_count; i++) {
+		dma_fence_chain_free(signals[i].chain);
+		if (signals[i].syncobj)
+			drm_syncobj_put(signals[i].syncobj);
+	}
+	kvfree(signals);
+}
+
+static int
+panfrost_prepare_sync_signals(struct drm_file *file,
+			      const struct drm_panfrost_sync_op *ops,
+			      u32 sync_count,
+			      struct panfrost_sync_signal **out_signals,
+			      u32 *out_signal_count)
+{
+	struct panfrost_sync_signal *signals = NULL;
+	u32 i, sig_idx = 0, sig_count = 0;
+	int ret;
+
+	*out_signals = NULL;
+	*out_signal_count = 0;
+
+	for (i = 0; i < sync_count; i++) {
+		ret = panfrost_check_sync_op(&ops[i]);
+		if (ret)
+			return ret;
+
+		if (panfrost_sync_op_is_signal(&ops[i]))
+			sig_count++;
+	}
+
+	if (!sig_count)
+		return 0;
+
+	signals = kvcalloc(sig_count, sizeof(*signals), GFP_KERNEL);
+	if (!signals)
+		return -ENOMEM;
+
+	for (i = 0; i < sync_count; i++) {
+		struct panfrost_sync_signal *sig;
+
+		if (!panfrost_sync_op_is_signal(&ops[i]))
+			continue;
+
+		sig = &signals[sig_idx++];
+		sig->syncobj = drm_syncobj_find(file, ops[i].handle);
+		if (!sig->syncobj) {
+			ret = -ENOENT;
+			goto err_free;
+		}
+
+		sig->point = ops[i].timeline_value;
+		if (sig->point) {
+			sig->chain = dma_fence_chain_alloc();
+			if (!sig->chain) {
+				ret = -ENOMEM;
+				goto err_free;
+			}
+		}
+	}
+
+	*out_signals = signals;
+	*out_signal_count = sig_count;
+	return 0;
+
+err_free:
+	panfrost_free_sync_signals(signals, sig_idx);
+	return ret;
+}
+
+static int
+panfrost_add_sync_deps(struct drm_file *file,
+		       const struct drm_panfrost_sync_op *ops,
+		       u32 sync_count,
+		       struct panfrost_job *job)
+{
+	u32 i;
+
+	for (i = 0; i < sync_count; i++) {
+		struct dma_fence *fence;
+		int ret;
+
+		if (panfrost_sync_op_is_signal(&ops[i]))
+			continue;
+
+		ret = drm_syncobj_find_fence(file, ops[i].handle,
+					     ops[i].timeline_value, 0, &fence);
+		if (ret)
+			return ret;
+
+		ret = drm_sched_job_add_dependency(&job->base, fence);
+		if (ret)
+			return ret;
+	}
+
+	return 0;
+}
+
+static void
+panfrost_signal_syncs(struct panfrost_sync_signal *signals,
+		      u32 signal_count,
+		      struct dma_fence *fence)
+{
+	u32 i;
+
+	for (i = 0; i < signal_count; i++) {
+		if (signals[i].chain) {
+			drm_syncobj_add_point(signals[i].syncobj,
+					      signals[i].chain,
+					      fence, signals[i].point);
+			signals[i].chain = NULL;
+		} else {
+			drm_syncobj_replace_fence(signals[i].syncobj, fence);
+		}
+	}
+}
+
 static int panfrost_ioctl_submit(struct drm_device *dev, void *data,
 		struct drm_file *file)
 {
 	struct panfrost_device *pfdev = to_panfrost_device(dev);
 	struct panfrost_file_priv *file_priv = file->driver_priv;
 	struct drm_panfrost_submit *args = data;
+	struct drm_panfrost_sync_op *sync_ops = NULL;
+	struct panfrost_sync_signal *sync_signals = NULL;
+	u32 sync_signal_count = 0;
 	struct drm_syncobj *sync_out = NULL;
 	struct panfrost_jm_ctx *jm_ctx;
 	struct panfrost_job *job;
@@ -304,10 +517,21 @@ static int panfrost_ioctl_submit(struct drm_device *dev, void *data,
 	if (args->requirements & ~JOB_REQUIREMENTS)
 		return -EINVAL;
 
+	ret = panfrost_copy_sync_ops(args, &sync_ops);
+	if (ret)
+		return ret;
+
+	ret = panfrost_prepare_sync_signals(file, sync_ops, args->sync_count,
+					    &sync_signals, &sync_signal_count);
+	if (ret)
+		goto out_free_sync_ops;
+
 	if (args->out_sync > 0) {
 		sync_out = drm_syncobj_find(file, args->out_sync);
-		if (!sync_out)
-			return -ENODEV;
+		if (!sync_out) {
+			ret = -ENODEV;
+			goto out_free_signals;
+		}
 	}
 
 	jm_ctx = panfrost_jm_ctx_from_handle(file, args->jm_ctx_handle);
@@ -344,6 +568,10 @@ static int panfrost_ioctl_submit(struct drm_device *dev, void *data,
 	if (ret)
 		goto out_cleanup_job;
 
+	ret = panfrost_add_sync_deps(file, sync_ops, args->sync_count, job);
+	if (ret)
+		goto out_cleanup_job;
+
 	ret = panfrost_lookup_bos(dev, file, args, job);
 	if (ret)
 		goto out_cleanup_job;
@@ -352,9 +580,12 @@ static int panfrost_ioctl_submit(struct drm_device *dev, void *data,
 	if (ret)
 		goto out_cleanup_job;
 
-	/* Update the return sync object for the job */
+	/* Update the return sync objects for the job */
 	if (sync_out)
 		drm_syncobj_replace_fence(sync_out, job->render_done_fence);
+
+	panfrost_signal_syncs(sync_signals, sync_signal_count,
+			      job->render_done_fence);
 
 out_cleanup_job:
 	if (ret)
@@ -366,6 +597,10 @@ out_put_jm_ctx:
 out_put_syncout:
 	if (sync_out)
 		drm_syncobj_put(sync_out);
+out_free_signals:
+	panfrost_free_sync_signals(sync_signals, sync_signal_count);
+out_free_sync_ops:
+	kvfree(sync_ops);
 
 	return ret;
 }
@@ -475,6 +710,12 @@ static int panfrost_ioctl_madvise(struct drm_device *dev, void *data,
 	}
 
 	bo = to_panfrost_bo(gem_obj);
+
+	if (bo->is_contig) {
+		args->retained = 1;
+		ret = (args->madv == PANFROST_MADV_WILLNEED) ? 0 : -EINVAL;
+		goto out_put_object;
+	}
 
 	ret = dma_resv_lock_interruptible(bo->base.base.resv, NULL);
 	if (ret)
@@ -663,6 +904,9 @@ static int panfrost_ioctl_query_bo_info(struct drm_device *dev, void *data,
 
 		if (!bo->base.map_wc)
 			args->create_flags |= PANFROST_BO_WB_MMAP;
+
+		if (bo->is_contig)
+			args->create_flags |= PANFROST_BO_CONTIG;
 	}
 
 	drm_gem_object_put(gem_obj);
@@ -932,9 +1176,12 @@ static void panfrost_debugfs_init(struct drm_minor *minor)
  * - 1.6 - adds PANFROST_BO_MAP_WB, PANFROST_IOCTL_SYNC_BO,
  *	   PANFROST_IOCTL_QUERY_BO_INFO and
  *	   DRM_PANFROST_PARAM_SELECTED_COHERENCY
+ * - 1.7 - adds PANFROST_BO_CONTIG for contiguous DMA/CMA scanout BOs and
+ *	   DRIVER_SYNCOBJ_TIMELINE sync_op support in SUBMIT
  */
 static const struct drm_driver panfrost_drm_driver = {
-	.driver_features	= DRIVER_RENDER | DRIVER_GEM | DRIVER_SYNCOBJ,
+	.driver_features	= DRIVER_RENDER | DRIVER_GEM | DRIVER_SYNCOBJ |
+				  DRIVER_SYNCOBJ_TIMELINE,
 	.open			= panfrost_open,
 	.postclose		= panfrost_postclose,
 	.show_fdinfo		= panfrost_show_fdinfo,
@@ -944,7 +1191,7 @@ static const struct drm_driver panfrost_drm_driver = {
 	.name			= "panfrost",
 	.desc			= "panfrost DRM",
 	.major			= 1,
-	.minor			= 6,
+	.minor			= 7,
 
 	.gem_create_object	= panfrost_gem_create_object,
 	.gem_prime_import	= panfrost_gem_prime_import,

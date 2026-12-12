@@ -4,6 +4,7 @@
 
 #include <linux/cleanup.h>
 #include <linux/err.h>
+#include <linux/iosys-map.h>
 #include <linux/slab.h>
 #include <linux/dma-buf.h>
 #include <linux/dma-mapping.h>
@@ -254,7 +255,8 @@ static enum drm_gem_object_status panfrost_gem_status(struct drm_gem_object *obj
 	struct panfrost_gem_object *bo = to_panfrost_bo(obj);
 	enum drm_gem_object_status res = 0;
 
-	if (drm_gem_is_imported(&bo->base.base) || bo->base.pages)
+	if (drm_gem_is_imported(&bo->base.base) || bo->base.pages ||
+	    bo->is_contig)
 		res |= DRM_GEM_OBJECT_RESIDENT;
 
 	if (bo->base.madv == PANFROST_MADV_DONTNEED)
@@ -269,7 +271,7 @@ static size_t panfrost_gem_rss(struct drm_gem_object *obj)
 
 	if (bo->is_heap) {
 		return bo->heap_rss_size;
-	} else if (bo->base.pages) {
+	} else if (bo->base.pages || bo->is_contig) {
 		WARN_ON(bo->heap_rss_size);
 		return bo->base.base.size;
 	}
@@ -304,11 +306,12 @@ panfrost_gem_prime_begin_cpu_access(struct dma_buf *dma_buf,
 {
 	struct drm_gem_object *obj = dma_buf->priv;
 	struct drm_device *dev = obj->dev;
+	struct panfrost_gem_object *bo = to_panfrost_bo(obj);
 	struct drm_gem_shmem_object *shmem = to_drm_gem_shmem_obj(obj);
 	struct dma_buf_attachment *attach;
 
 	dma_resv_lock(obj->resv, NULL);
-	if (shmem->sgt)
+	if (shmem->sgt && !(bo->is_contig && shmem->map_wc))
 		dma_sync_sgtable_for_cpu(dev->dev, shmem->sgt, dir);
 
 	if (shmem->vaddr)
@@ -331,6 +334,7 @@ panfrost_gem_prime_end_cpu_access(struct dma_buf *dma_buf,
 {
 	struct drm_gem_object *obj = dma_buf->priv;
 	struct drm_device *dev = obj->dev;
+	struct panfrost_gem_object *bo = to_panfrost_bo(obj);
 	struct drm_gem_shmem_object *shmem = to_drm_gem_shmem_obj(obj);
 	struct dma_buf_attachment *attach;
 
@@ -345,7 +349,7 @@ panfrost_gem_prime_end_cpu_access(struct dma_buf *dma_buf,
 	if (shmem->vaddr)
 		flush_kernel_vmap_range(shmem->vaddr, shmem->base.size);
 
-	if (shmem->sgt)
+	if (shmem->sgt && !(bo->is_contig && shmem->map_wc))
 		dma_sync_sgtable_for_device(dev->dev, shmem->sgt, dir);
 
 	dma_resv_unlock(obj->resv);
@@ -416,6 +420,136 @@ static const struct drm_gem_object_funcs panfrost_gem_funcs = {
 	.vm_ops = &drm_gem_shmem_vm_ops,
 };
 
+static void panfrost_gem_contig_free_object(struct drm_gem_object *obj)
+{
+	struct panfrost_gem_object *bo = to_panfrost_bo(obj);
+	struct panfrost_device *pfdev = to_panfrost_device(obj->dev);
+
+	mutex_lock(&pfdev->shrinker_lock);
+	list_del_init(&bo->base.madv_list);
+	mutex_unlock(&pfdev->shrinker_lock);
+
+	WARN_ON_ONCE(!list_empty(&bo->mappings.list));
+
+	kfree_const(bo->label.str);
+	panfrost_gem_debugfs_bo_rm(bo);
+	mutex_destroy(&bo->label.lock);
+
+	if (bo->base.sgt) {
+		sg_free_table(bo->base.sgt);
+		kfree(bo->base.sgt);
+		bo->base.sgt = NULL;
+	}
+
+	if (bo->contig_vaddr) {
+		if (!bo->base.map_wc)
+			dma_free_noncoherent(pfdev->base.dev, obj->size,
+					     bo->contig_vaddr,
+					     bo->contig_dma_addr,
+					     DMA_BIDIRECTIONAL);
+		else
+			dma_free_wc(pfdev->base.dev, obj->size,
+				    bo->contig_vaddr, bo->contig_dma_addr);
+		bo->contig_vaddr = NULL;
+	}
+
+	drm_gem_object_release(obj);
+	kfree(bo);
+}
+
+static void panfrost_gem_contig_print_info(struct drm_printer *p,
+					   unsigned int indent,
+					   const struct drm_gem_object *obj)
+{
+	const struct panfrost_gem_object *bo =
+		container_of(obj, struct panfrost_gem_object, base.base);
+
+	drm_printf_indent(p, indent, "contig=1\n");
+	drm_printf_indent(p, indent, "dma_addr=%pad\n", &bo->contig_dma_addr);
+	drm_printf_indent(p, indent, "vaddr=%p\n", bo->contig_vaddr);
+}
+
+static int panfrost_gem_contig_pin(struct drm_gem_object *obj)
+{
+	return 0;
+}
+
+static void panfrost_gem_contig_unpin(struct drm_gem_object *obj)
+{
+}
+
+static struct sg_table *
+panfrost_gem_contig_get_sg_table(struct drm_gem_object *obj)
+{
+	struct panfrost_gem_object *bo = to_panfrost_bo(obj);
+	struct sg_table *sgt;
+	int ret;
+
+	sgt = kzalloc_obj(*sgt);
+	if (!sgt)
+		return ERR_PTR(-ENOMEM);
+
+	ret = dma_get_sgtable(obj->dev->dev, sgt, bo->contig_vaddr,
+			      bo->contig_dma_addr, obj->size);
+	if (ret < 0) {
+		kfree(sgt);
+		return ERR_PTR(ret);
+	}
+
+	return sgt;
+}
+
+static int panfrost_gem_contig_vmap(struct drm_gem_object *obj,
+				    struct iosys_map *map)
+{
+	struct panfrost_gem_object *bo = to_panfrost_bo(obj);
+
+	iosys_map_set_vaddr(map, bo->contig_vaddr);
+	return 0;
+}
+
+static int panfrost_gem_contig_mmap(struct drm_gem_object *obj,
+				    struct vm_area_struct *vma)
+{
+	struct panfrost_gem_object *bo = to_panfrost_bo(obj);
+
+	if (is_cow_mapping(vma->vm_flags))
+		return -EINVAL;
+
+	vma->vm_pgoff -= drm_vma_node_start(&obj->vma_node);
+	vm_flags_mod(vma, VM_DONTDUMP | VM_DONTEXPAND, VM_PFNMAP);
+
+	if (!bo->base.map_wc) {
+		vma->vm_page_prot = vm_get_page_prot(vma->vm_flags);
+		return dma_mmap_pages(obj->dev->dev, vma, obj->size,
+				      virt_to_page(bo->contig_vaddr));
+	}
+
+	return dma_mmap_wc(obj->dev->dev, vma, bo->contig_vaddr,
+			   bo->contig_dma_addr, obj->size);
+}
+
+static const struct vm_operations_struct panfrost_gem_contig_vm_ops = {
+	.open = drm_gem_vm_open,
+	.close = drm_gem_vm_close,
+};
+
+static const struct drm_gem_object_funcs panfrost_gem_contig_funcs = {
+	.free = panfrost_gem_contig_free_object,
+	.open = panfrost_gem_open,
+	.close = panfrost_gem_close,
+	.print_info = panfrost_gem_contig_print_info,
+	.pin = panfrost_gem_contig_pin,
+	.unpin = panfrost_gem_contig_unpin,
+	.get_sg_table = panfrost_gem_contig_get_sg_table,
+	.export = panfrost_gem_prime_export,
+	.vmap = panfrost_gem_contig_vmap,
+	.mmap = panfrost_gem_contig_mmap,
+	.status = panfrost_gem_status,
+	.rss = panfrost_gem_rss,
+	.vm_ops = &panfrost_gem_contig_vm_ops,
+};
+
 /**
  * panfrost_gem_create_object - Implementation of driver->gem_create_object.
  * @dev: DRM device
@@ -468,17 +602,102 @@ should_map_wc(struct panfrost_gem_object *bo)
 	return true;
 }
 
+static struct panfrost_gem_object *
+panfrost_gem_create_contig(struct drm_device *dev, size_t size, u32 flags)
+{
+	struct panfrost_device *pfdev = to_panfrost_device(dev);
+	struct panfrost_gem_object *bo;
+	struct sg_table *sgt;
+	int ret;
+
+	size = PAGE_ALIGN(size);
+	if (!size)
+		return ERR_PTR(-EINVAL);
+
+	bo = kzalloc_obj(*bo);
+	if (!bo)
+		return ERR_PTR(-ENOMEM);
+
+	INIT_LIST_HEAD(&bo->mappings.list);
+	mutex_init(&bo->mappings.lock);
+	INIT_LIST_HEAD(&bo->base.madv_list);
+	mutex_init(&bo->label.lock);
+#ifdef CONFIG_DEBUG_FS
+	INIT_LIST_HEAD(&bo->debugfs.node);
+#endif
+
+	bo->base.base.funcs = &panfrost_gem_contig_funcs;
+	drm_gem_private_object_init(dev, &bo->base.base, size);
+
+	bo->is_contig = true;
+	bo->noexec = !!(flags & PANFROST_BO_NOEXEC);
+	bo->wb_mmap = !!(flags & PANFROST_BO_WB_MMAP);
+	bo->base.map_wc = should_map_wc(bo);
+
+	ret = drm_gem_create_mmap_offset(&bo->base.base);
+	if (ret) {
+		drm_gem_object_put(&bo->base.base);
+		return ERR_PTR(ret);
+	}
+
+	panfrost_gem_debugfs_bo_add(pfdev, bo);
+
+	if (!bo->base.map_wc) {
+		bo->contig_vaddr = dma_alloc_noncoherent(dev->dev, size,
+							 &bo->contig_dma_addr,
+							 DMA_BIDIRECTIONAL,
+							 GFP_KERNEL | __GFP_NOWARN);
+		if (bo->contig_vaddr)
+			dma_sync_single_for_device(dev->dev,
+						   bo->contig_dma_addr, size,
+						   DMA_TO_DEVICE);
+	} else {
+		bo->contig_vaddr = dma_alloc_wc(dev->dev, size,
+						&bo->contig_dma_addr,
+						GFP_KERNEL | __GFP_NOWARN);
+	}
+	if (!bo->contig_vaddr) {
+		drm_gem_object_put(&bo->base.base);
+		return ERR_PTR(-ENOMEM);
+	}
+
+	sgt = kzalloc_obj(*sgt);
+	if (!sgt) {
+		drm_gem_object_put(&bo->base.base);
+		return ERR_PTR(-ENOMEM);
+	}
+
+	ret = dma_get_sgtable(dev->dev, sgt, bo->contig_vaddr,
+			      bo->contig_dma_addr, size);
+	if (ret) {
+		kfree(sgt);
+		drm_gem_object_put(&bo->base.base);
+		return ERR_PTR(ret);
+	}
+
+	sg_dma_address(sgt->sgl) = bo->contig_dma_addr;
+	sg_dma_len(sgt->sgl) = size;
+	sgt->nents = 1;
+	bo->base.sgt = sgt;
+
+	return bo;
+}
+
 struct panfrost_gem_object *
 panfrost_gem_create(struct drm_device *dev, size_t size, u32 flags)
 {
 	struct drm_gem_shmem_object *shmem;
 	struct panfrost_gem_object *bo;
 
-	/* The heap buffer is not supposed to be CPU-visible, so don't allow
-	 * WB_MMAP on those.
+	/* The heap buffer is not supposed to be CPU-visible or DMA-contiguous,
+	 * so don't allow WB_MMAP or CONTIG on those.
 	 */
-	if ((flags & PANFROST_BO_HEAP) && (flags & PANFROST_BO_WB_MMAP))
+	if ((flags & PANFROST_BO_HEAP) &&
+	    (flags & (PANFROST_BO_WB_MMAP | PANFROST_BO_CONTIG)))
 		return ERR_PTR(-EINVAL);
+
+	if (flags & PANFROST_BO_CONTIG)
+		return panfrost_gem_create_contig(dev, size, flags);
 
 	/* Round up heap allocations to 2MB to keep fault handling simple */
 	if (flags & PANFROST_BO_HEAP)
@@ -574,9 +793,15 @@ panfrost_gem_sync(struct drm_gem_object *obj, u32 type, u32 offset, u32 size)
 	if (size == 0)
 		return 0;
 
-	sgt = drm_gem_shmem_get_pages_sgt(shmem);
-	if (IS_ERR(sgt))
-		return PTR_ERR(sgt);
+	if (bo->is_contig) {
+		sgt = shmem->sgt;
+		if (!sgt)
+			return -EINVAL;
+	} else {
+		sgt = drm_gem_shmem_get_pages_sgt(shmem);
+		if (IS_ERR(sgt))
+			return PTR_ERR(sgt);
+	}
 
 	for_each_sgtable_dma_sg(sgt, sgl, count) {
 		if (size == 0)

@@ -474,9 +474,15 @@ int panfrost_mmu_map(struct panfrost_gem_mapping *mapping)
 	if (bo->noexec)
 		prot |= IOMMU_NOEXEC;
 
-	sgt = drm_gem_shmem_get_pages_sgt(shmem);
-	if (WARN_ON(IS_ERR(sgt)))
-		return PTR_ERR(sgt);
+	if (bo->is_contig) {
+		sgt = shmem->sgt;
+		if (WARN_ON(!sgt))
+			return -EINVAL;
+	} else {
+		sgt = drm_gem_shmem_get_pages_sgt(shmem);
+		if (WARN_ON(IS_ERR(sgt)))
+			return PTR_ERR(sgt);
+	}
 
 	ret = mmu_map_sg(pfdev, mapping->mmu, mapping->mmnode.start << PAGE_SHIFT,
 			 prot, sgt);
@@ -488,7 +494,8 @@ int panfrost_mmu_map(struct panfrost_gem_mapping *mapping)
 	return 0;
 
 err_put_pages:
-	drm_gem_shmem_put_pages_locked(shmem);
+	if (!bo->is_contig)
+		drm_gem_shmem_put_pages_locked(shmem);
 	return ret;
 }
 

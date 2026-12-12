@@ -97,11 +97,16 @@ struct panfrost_gem_object {
 
 	bool noexec		:1;
 	bool is_heap		:1;
+	bool is_contig		:1;
 
 	/* On coherent devices, this reflects the creation flags, not the true
 	 * cacheability attribute of the mapping.
 	 */
 	bool wb_mmap		:1;
+
+	/* Backing store for PANFROST_BO_CONTIG DMA/CMA allocations. */
+	void *contig_vaddr;
+	dma_addr_t contig_dma_addr;
 
 #ifdef CONFIG_DEBUG_FS
 	struct panfrost_gem_debugfs debugfs;
