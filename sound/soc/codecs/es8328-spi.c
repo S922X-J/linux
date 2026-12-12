@@ -22,7 +22,8 @@ MODULE_DEVICE_TABLE(of, es8328_of_match);
 static int es8328_spi_probe(struct spi_device *spi)
 {
 	return es8328_probe(&spi->dev,
-			devm_regmap_init_spi(spi, &es8328_regmap_config));
+			    devm_regmap_init_spi(spi, &es8328_regmap_config),
+			    ES8328_TYPE_ES8328);
 }
 
 static struct spi_driver es8328_spi_driver = {

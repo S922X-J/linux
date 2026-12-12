@@ -66,9 +66,11 @@ static const char * const supply_names[ES8328_SUPPLY_NUM] = {
 };
 
 #define ES8328_RATES (SNDRV_PCM_RATE_192000 | \
+		SNDRV_PCM_RATE_176400 | \
 		SNDRV_PCM_RATE_96000 | \
 		SNDRV_PCM_RATE_88200 | \
 		SNDRV_PCM_RATE_8000_48000)
+#define ES8388_RATES SNDRV_PCM_RATE_8000_96000
 #define ES8328_FORMATS (SNDRV_PCM_FMTBIT_S16_LE | \
 		SNDRV_PCM_FMTBIT_S18_3LE | \
 		SNDRV_PCM_FMTBIT_S20_3LE | \
@@ -78,6 +80,7 @@ static const char * const supply_names[ES8328_SUPPLY_NUM] = {
 struct es8328_priv {
 	struct regmap *regmap;
 	struct clk *clk;
+	unsigned int sysclk;
 	int playback_fs;
 	bool deemph;
 	int mclkdiv2;
@@ -490,6 +493,42 @@ static int es8328_hw_params(struct snd_pcm_substream *substream,
 		}
 		ratio = es8328->mclk_ratios[i];
 	} else {
+		if (es8328->sysclk) {
+			unsigned int rate = params_rate(params);
+			unsigned int fs_ratio =
+				DIV_ROUND_CLOSEST(es8328->sysclk, rate);
+			s64 diff = (s64)es8328->sysclk - (s64)fs_ratio * rate;
+
+			if (diff < -100 || diff > 100) {
+				dev_err(component->dev,
+					"MCLK %u is not a valid multiple of rate %u\n",
+					es8328->sysclk, rate);
+				return -EINVAL;
+			}
+
+			switch (fs_ratio) {
+			case 128:
+			case 192:
+				if (rate <= 50000)
+					return -EINVAL;
+				break;
+			case 256:
+			case 384:
+			case 512:
+				break;
+			case 768:
+			case 1024:
+			case 1536:
+				if (rate > 50000)
+					return -EINVAL;
+				break;
+			default:
+				dev_err(component->dev,
+					"Unsupported MCLK/LRCK ratio %u\n",
+					fs_ratio);
+				return -EINVAL;
+			}
+		}
 		ratio = 0;
 		es8328->mclkdiv2 = 0;
 	}
@@ -580,9 +619,14 @@ static int es8328_set_sysclk(struct snd_soc_dai *codec_dai,
 		es8328->mclk_ratios = ratios_12288;
 		break;
 	default:
-		return -EINVAL;
+		if (es8328->provider || freq < 1024000 || freq > 50000000)
+			return -EINVAL;
+		es8328->sysclk_constraints = NULL;
+		es8328->mclk_ratios = NULL;
+		break;
 	}
 
+	es8328->sysclk = freq;
 	es8328->mclkdiv2 = mclkdiv2;
 	return 0;
 }
@@ -751,6 +795,26 @@ static struct snd_soc_dai_driver es8328_dai = {
 	.symmetric_rate = 1,
 };
 
+static struct snd_soc_dai_driver es8388_dai = {
+	.name = "es8328-hifi-analog",
+	.playback = {
+		.stream_name = "Playback",
+		.channels_min = 2,
+		.channels_max = 2,
+		.rates = ES8388_RATES,
+		.formats = ES8328_FORMATS,
+	},
+	.capture = {
+		.stream_name = "Capture",
+		.channels_min = 2,
+		.channels_max = 2,
+		.rates = ES8388_RATES,
+		.formats = ES8328_FORMATS,
+	},
+	.ops = &es8328_dai_ops,
+	.symmetric_rate = 1,
+};
+
 static int es8328_suspend(struct snd_soc_component *component)
 {
 	struct es8328_priv *es8328;
@@ -879,8 +943,10 @@ static const struct snd_soc_component_driver es8328_component_driver = {
 	.endianness		= 1,
 };
 
-int es8328_probe(struct device *dev, struct regmap *regmap)
+int es8328_probe(struct device *dev, struct regmap *regmap,
+		 enum es8328_type type)
 {
+	struct snd_soc_dai_driver *dai;
 	struct es8328_priv *es8328;
 	int ret;
 	int i;
@@ -906,8 +972,10 @@ int es8328_probe(struct device *dev, struct regmap *regmap)
 
 	dev_set_drvdata(dev, es8328);
 
+	dai = (type == ES8328_TYPE_ES8388) ? &es8388_dai : &es8328_dai;
+
 	return devm_snd_soc_register_component(dev,
-			&es8328_component_driver, &es8328_dai, 1);
+			&es8328_component_driver, dai, 1);
 }
 EXPORT_SYMBOL_GPL(es8328_probe);
 
