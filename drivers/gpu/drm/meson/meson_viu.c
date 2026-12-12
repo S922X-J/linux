@@ -370,6 +370,8 @@ void meson_viu_g12a_enable_osd1_afbc(struct meson_drm *priv)
 	switch (priv->afbcd.format) {
 	case DRM_FORMAT_XBGR8888:
 	case DRM_FORMAT_ABGR8888:
+	case DRM_FORMAT_XBGR2101010:
+	case DRM_FORMAT_ABGR2101010:
 		afbc_order = OSD1_MALI_ORDER_ABGR;
 		break;
 	}

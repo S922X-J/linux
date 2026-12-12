@@ -72,6 +72,12 @@ struct meson_plane {
 
 #define FRAC_16_16(mult, div)    (((mult) << 16) / (div))
 
+#define MESON_MOD_AFBC_VALID_BITS (AFBC_FORMAT_MOD_BLOCK_SIZE_16x16 |	\
+				   AFBC_FORMAT_MOD_BLOCK_SIZE_32x8 |	\
+				   AFBC_FORMAT_MOD_YTR |		\
+				   AFBC_FORMAT_MOD_SPARSE |		\
+				   AFBC_FORMAT_MOD_SPLIT)
+
 static int meson_plane_atomic_check(struct drm_plane *plane,
 				    struct drm_atomic_commit *state)
 {
@@ -81,6 +87,21 @@ static int meson_plane_atomic_check(struct drm_plane *plane,
 
 	if (!new_plane_state->crtc)
 		return 0;
+
+	/*
+	 * G12A/G12B linear OSD1 MIF has no 10-bit RGB unpack mode; 10-bit
+	 * ABGR2101010/XBGR2101010 is only supported through the Mali AFBC
+	 * decoder path.
+	 */
+	if (new_plane_state->fb) {
+		u32 format = new_plane_state->fb->format->format;
+		u64 modifier = new_plane_state->fb->modifier;
+
+		if ((format == DRM_FORMAT_ABGR2101010 ||
+		     format == DRM_FORMAT_XBGR2101010) &&
+		    !plane->funcs->format_mod_supported(plane, format, modifier))
+			return -EINVAL;
+	}
 
 	crtc_state = drm_atomic_get_crtc_state(state,
 					       new_plane_state->crtc);
@@ -98,12 +119,6 @@ static int meson_plane_atomic_check(struct drm_plane *plane,
 						   DRM_PLANE_NO_SCALING,
 						   false, true);
 }
-
-#define MESON_MOD_AFBC_VALID_BITS (AFBC_FORMAT_MOD_BLOCK_SIZE_16x16 |	\
-				   AFBC_FORMAT_MOD_BLOCK_SIZE_32x8 |	\
-				   AFBC_FORMAT_MOD_YTR |		\
-				   AFBC_FORMAT_MOD_SPARSE |		\
-				   AFBC_FORMAT_MOD_SPLIT)
 
 /* Takes a fixed 16.16 number and converts it to integer. */
 static inline int64_t fixed16_to_int(int64_t value)
@@ -124,6 +139,8 @@ static u32 meson_g12a_afbcd_line_stride(struct meson_drm *priv)
 	case DRM_FORMAT_ARGB8888:
 	case DRM_FORMAT_XBGR8888:
 	case DRM_FORMAT_ABGR8888:
+	case DRM_FORMAT_XBGR2101010:
+	case DRM_FORMAT_ABGR2101010:
 		line_stride = ((priv->viu.osd1_width << 5) + 127) >> 7;
 		break;
 	}
@@ -236,12 +253,14 @@ static void meson_plane_atomic_update(struct drm_plane *plane,
 	switch (fb->format->format) {
 	case DRM_FORMAT_XRGB8888:
 	case DRM_FORMAT_XBGR8888:
-		/* For XRGB, replace the pixel's alpha by 0xFF */
+	case DRM_FORMAT_XBGR2101010:
+		/* For XRGB/XBGR, replace the pixel's alpha by 0xFF */
 		priv->viu.osd1_ctrl_stat2 |= OSD_REPLACE_EN;
 		break;
 	case DRM_FORMAT_ARGB8888:
 	case DRM_FORMAT_ABGR8888:
-		/* For ARGB, use the pixel's alpha */
+	case DRM_FORMAT_ABGR2101010:
+		/* For ARGB/ABGR, use the pixel's alpha */
 		priv->viu.osd1_ctrl_stat2 &= ~OSD_REPLACE_EN;
 		break;
 	}
@@ -436,8 +455,15 @@ static bool meson_plane_format_mod_supported(struct drm_plane *plane,
 	if (modifier == DRM_FORMAT_MOD_INVALID)
 		return false;
 
-	if (modifier == DRM_FORMAT_MOD_LINEAR)
-		return true;
+	if (modifier == DRM_FORMAT_MOD_LINEAR) {
+		switch (format) {
+		case DRM_FORMAT_ABGR2101010:
+		case DRM_FORMAT_XBGR2101010:
+			return false;
+		default:
+			return true;
+		}
+	}
 
 	if (!meson_vpu_is_compatible(priv, VPU_COMPATIBLE_GXM) &&
 	    !meson_vpu_is_compatible(priv, VPU_COMPATIBLE_G12A))
@@ -477,6 +503,17 @@ static const uint32_t supported_drm_formats[] = {
 	DRM_FORMAT_ABGR8888,
 	DRM_FORMAT_XRGB8888,
 	DRM_FORMAT_XBGR8888,
+	DRM_FORMAT_RGB888,
+	DRM_FORMAT_RGB565,
+};
+
+static const u32 supported_drm_formats_g12a[] = {
+	DRM_FORMAT_ARGB8888,
+	DRM_FORMAT_ABGR8888,
+	DRM_FORMAT_XRGB8888,
+	DRM_FORMAT_XBGR8888,
+	DRM_FORMAT_ABGR2101010,
+	DRM_FORMAT_XBGR2101010,
 	DRM_FORMAT_RGB888,
 	DRM_FORMAT_RGB565,
 };
@@ -534,6 +571,8 @@ int meson_plane_create(struct meson_drm *priv)
 {
 	struct meson_plane *meson_plane;
 	struct drm_plane *plane;
+	const u32 *formats = supported_drm_formats;
+	unsigned int num_formats = ARRAY_SIZE(supported_drm_formats);
 	const uint64_t *format_modifiers = format_modifiers_default;
 	int ret;
 
@@ -545,15 +584,17 @@ int meson_plane_create(struct meson_drm *priv)
 	meson_plane->priv = priv;
 	plane = &meson_plane->base;
 
-	if (meson_vpu_is_compatible(priv, VPU_COMPATIBLE_GXM))
+	if (meson_vpu_is_compatible(priv, VPU_COMPATIBLE_GXM)) {
 		format_modifiers = format_modifiers_afbc_gxm;
-	else if (meson_vpu_is_compatible(priv, VPU_COMPATIBLE_G12A))
+	} else if (meson_vpu_is_compatible(priv, VPU_COMPATIBLE_G12A)) {
+		formats = supported_drm_formats_g12a;
+		num_formats = ARRAY_SIZE(supported_drm_formats_g12a);
 		format_modifiers = format_modifiers_afbc_g12a;
+	}
 
 	ret = drm_universal_plane_init(priv->drm, plane, 0xFF,
 					&meson_plane_funcs,
-					supported_drm_formats,
-					ARRAY_SIZE(supported_drm_formats),
+					formats, num_formats,
 					format_modifiers,
 					DRM_PLANE_TYPE_PRIMARY, "meson_primary_plane");
 	if (ret) {
