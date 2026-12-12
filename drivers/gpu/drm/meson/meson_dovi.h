@@ -72,6 +72,9 @@ struct meson_drm;
 #define MESON_DOVI_MAX_EXT_BLOCKS	64
 #define MESON_DOVI_MAX_EXT_PAYLOAD	64
 #define MESON_DOVI_MAX_CACHE_SLOTS	16
+#define MESON_DOVI_HDR10PLUS_MAX_DIST	15
+#define MESON_DOVI_HDR10PLUS_MAX_ANCHORS 15
+#define MESON_DOVI_HDR10PLUS_MAX_RPU	384
 
 enum meson_dovi_output_mode {
 	MESON_DOVI_MODE_OFF = 0,
@@ -486,6 +489,41 @@ struct meson_dovi_ctrl_output {
 	u32 osd_height;
 };
 
+struct meson_dovi_hdr10plus_md {
+	u32 target_display_max_lum_0001;
+	u32 maxscl_01[3];
+	u32 avg_maxrgb_01;
+	u8 num_dist;
+	u8 dist_pct[MESON_DOVI_HDR10PLUS_MAX_DIST];
+	u32 dist_val_01[MESON_DOVI_HDR10PLUS_MAX_DIST];
+	bool tone_mapping_flag;
+	u16 knee_x_12;
+	u16 knee_y_12;
+	u8 num_anchors;
+	u16 anchors_10[MESON_DOVI_HDR10PLUS_MAX_ANCHORS];
+	bool color_sat_flag;
+	u8 color_sat_weight;
+	bool has_mdcv;
+	bool has_cll;
+	u16 source_min_pq;
+	u16 source_max_pq;
+	u16 max_cll;
+	u16 max_fall;
+	u16 min_lum_10000;
+	u16 max_lum;
+};
+
+struct meson_dovi_hdr10plus_ctx {
+	bool valid;
+	u16 prev_min_pq;
+	u16 prev_max_pq;
+	u16 prev_avg_pq;
+	u16 ema_avg_pq;
+	u16 ema_max_pq;
+	u8 prev_num_anchors;
+	u16 prev_anchors_10[MESON_DOVI_HDR10PLUS_MAX_ANCHORS];
+};
+
 struct meson_dovi_ctx {
 	struct mutex state_lock; /* serializes RPU parse and frame prep */
 	spinlock_t commit_lock; /* protects slot index & VSYNC handoff */
@@ -524,6 +562,7 @@ struct meson_dovi_ctx {
 	u8 last_vsi[32];
 	size_t last_vsi_len;
 	bool hdr10_if_sent;
+	struct meson_dovi_hdr10plus_ctx hdr10plus_ctx;
 	/* Saved G12A/G12B VPP/VIU registers restored on DV bypass */
 	bool vpp_saved;
 	u32 saved_dolby_ctrl;
@@ -588,6 +627,21 @@ int meson_dovi_build_hdr10_infoframe(const struct meson_dovi_vsvdb_info *vsvdb,
 int meson_dovi_control_path(const struct meson_dovi_ctrl_input *in,
 			    struct meson_dovi_comp_cfg *comp_scratch,
 			    struct meson_dovi_ctrl_output *out);
+
+/* Integer-only ST 2094-40 (HDR10+) -> DV Profile 8.1 (meson_dovi_hdr10plus.c) */
+void meson_dovi_hdr10plus_ctx_init(struct meson_dovi_hdr10plus_ctx *ctx);
+int meson_dovi_hdr10plus_parse_t35(const u8 *buf, size_t len,
+				   struct meson_dovi_hdr10plus_md *out);
+int meson_dovi_hdr10plus_parse_vsif27(const u8 buf[27],
+				      struct meson_dovi_hdr10plus_md *out);
+int meson_dovi_hdr10plus_pack_vsif27(const struct meson_dovi_hdr10plus_md *md,
+				     u8 out[27]);
+int meson_dovi_hdr10plus_to_rpu(struct meson_dovi_hdr10plus_ctx *ctx,
+				const struct meson_dovi_hdr10plus_md *md,
+				u8 *out, size_t out_cap);
+int meson_dovi_hdr10plus_vsif27_to_rpu(struct meson_dovi_hdr10plus_ctx *ctx,
+				       const u8 vsif27[27],
+				       u8 *out, size_t out_cap);
 
 /* G12A/G12B hardware integration (meson_dovi_hw.c) */
 #if IS_ENABLED(CONFIG_DRM_MESON_DOVI)
