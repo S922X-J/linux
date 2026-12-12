@@ -845,6 +845,13 @@ void meson_encoder_hdmi_update_vsi(struct meson_drm *priv,
 	}
 }
 
+bool meson_encoder_hdmi_supports_hdr10plus(struct meson_drm *priv)
+{
+	struct meson_encoder_hdmi *encoder_hdmi = priv->encoders[MESON_ENC_HDMI];
+
+	return encoder_hdmi && encoder_hdmi->hdr10plus_supported;
+}
+
 void meson_encoder_hdmi_remove(struct meson_drm *priv)
 {
 	struct meson_encoder_hdmi *meson_encoder_hdmi;

@@ -454,6 +454,7 @@ int meson_dovi_init(struct meson_drm *priv)
 	mutex_init(&ctx->state_lock);
 	spin_lock_init(&ctx->commit_lock);
 	ctx->mode = MESON_DOVI_MODE_OFF;
+	meson_dovi_hdr10plus_ctx_init(&ctx->hdr10plus_ctx);
 	priv->dovi = ctx;
 	return 0;
 }
@@ -544,6 +545,25 @@ void meson_dovi_update_edid(struct meson_drm *priv, const u8 *edid,
 			ctx->hdr10_if_sent = false;
 	}
 	mutex_unlock(&ctx->state_lock);
+}
+
+enum meson_dovi_output_mode meson_dovi_select_auto_mode(struct meson_drm *priv)
+{
+	struct meson_dovi_ctx *ctx = priv->dovi;
+	enum meson_dovi_output_mode mode = MESON_DOVI_MODE_OFF;
+
+	if (!ctx)
+		return MESON_DOVI_MODE_OFF;
+
+	mutex_lock(&ctx->state_lock);
+	if (ctx->vsvdb.valid) {
+		if (ctx->vsvdb.std_mode)
+			mode = MESON_DOVI_MODE_TV_LED;
+		else if (ctx->vsvdb.low_latency)
+			mode = MESON_DOVI_MODE_LLDV_YUV422;
+	}
+	mutex_unlock(&ctx->state_lock);
+	return mode;
 }
 
 static void meson_dovi_fill_ctrl_input(const struct meson_dovi_ctx *ctx,
@@ -728,6 +748,7 @@ int meson_dovi_prepare_frame(struct meson_drm *priv,
 			ctx->hdr10_if_sent = false;
 		}
 		memset(ctx->parser.slot_valid, 0, sizeof(ctx->parser.slot_valid));
+		meson_dovi_hdr10plus_ctx_init(&ctx->hdr10plus_ctx);
 		ctx->last_prepared_valid = false;
 		spin_lock_irqsave(&ctx->commit_lock, flags);
 		ctx->pending_commit = false;

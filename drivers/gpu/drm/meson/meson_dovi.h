@@ -8,6 +8,7 @@
 #define __MESON_DOVI_H
 
 #include <linux/build_bug.h>
+#include <linux/errno.h>
 #include <linux/mutex.h>
 #include <linux/spinlock.h>
 #include <linux/types.h>
@@ -563,6 +564,8 @@ struct meson_dovi_ctx {
 	size_t last_vsi_len;
 	bool hdr10_if_sent;
 	struct meson_dovi_hdr10plus_ctx hdr10plus_ctx;
+	struct meson_dovi_hdr10plus_md hdr10plus_md;
+	u8 hdr10plus_rpu[MESON_DOVI_HDR10PLUS_MAX_RPU];
 	/* Saved G12A/G12B VPP/VIU registers restored on DV bypass */
 	bool vpp_saved;
 	u32 saved_dolby_ctrl;
@@ -629,6 +632,7 @@ int meson_dovi_control_path(const struct meson_dovi_ctrl_input *in,
 			    struct meson_dovi_ctrl_output *out);
 
 /* Integer-only ST 2094-40 (HDR10+) -> DV Profile 8.1 (meson_dovi_hdr10plus.c) */
+#if IS_ENABLED(CONFIG_DRM_MESON_DOVI)
 void meson_dovi_hdr10plus_ctx_init(struct meson_dovi_hdr10plus_ctx *ctx);
 int meson_dovi_hdr10plus_parse_t35(const u8 *buf, size_t len,
 				   struct meson_dovi_hdr10plus_md *out);
@@ -642,6 +646,49 @@ int meson_dovi_hdr10plus_to_rpu(struct meson_dovi_hdr10plus_ctx *ctx,
 int meson_dovi_hdr10plus_vsif27_to_rpu(struct meson_dovi_hdr10plus_ctx *ctx,
 				       const u8 vsif27[27],
 				       u8 *out, size_t out_cap);
+#else
+static inline void
+meson_dovi_hdr10plus_ctx_init(struct meson_dovi_hdr10plus_ctx *ctx)
+{
+}
+
+static inline int
+meson_dovi_hdr10plus_parse_t35(const u8 *buf, size_t len,
+			       struct meson_dovi_hdr10plus_md *out)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline int
+meson_dovi_hdr10plus_parse_vsif27(const u8 buf[27],
+				  struct meson_dovi_hdr10plus_md *out)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline int
+meson_dovi_hdr10plus_pack_vsif27(const struct meson_dovi_hdr10plus_md *md,
+				 u8 out[27])
+{
+	return -EOPNOTSUPP;
+}
+
+static inline int
+meson_dovi_hdr10plus_to_rpu(struct meson_dovi_hdr10plus_ctx *ctx,
+			    const struct meson_dovi_hdr10plus_md *md,
+			    u8 *out, size_t out_cap)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline int
+meson_dovi_hdr10plus_vsif27_to_rpu(struct meson_dovi_hdr10plus_ctx *ctx,
+				   const u8 vsif27[27],
+				   u8 *out, size_t out_cap)
+{
+	return -EOPNOTSUPP;
+}
+#endif
 
 /* G12A/G12B hardware integration (meson_dovi_hw.c) */
 #if IS_ENABLED(CONFIG_DRM_MESON_DOVI)
@@ -649,6 +696,7 @@ int meson_dovi_init(struct meson_drm *priv);
 void meson_dovi_fini(struct meson_drm *priv);
 void meson_dovi_update_edid(struct meson_drm *priv, const u8 *edid,
 			    size_t edid_len);
+enum meson_dovi_output_mode meson_dovi_select_auto_mode(struct meson_drm *priv);
 int meson_dovi_validate_state(struct meson_drm *priv,
 			      enum meson_dovi_output_mode mode,
 			      const u8 *rpu_buf, size_t rpu_len);
@@ -675,6 +723,12 @@ static inline void meson_dovi_fini(struct meson_drm *priv)
 static inline void meson_dovi_update_edid(struct meson_drm *priv,
 					  const u8 *edid, size_t edid_len)
 {
+}
+
+static inline enum meson_dovi_output_mode
+meson_dovi_select_auto_mode(struct meson_drm *priv)
+{
+	return MESON_DOVI_MODE_OFF;
 }
 
 static inline int meson_dovi_validate_state(struct meson_drm *priv,

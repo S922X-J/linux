@@ -12,7 +12,9 @@
 #include <linux/bitfield.h>
 #include <linux/device.h>
 #include <linux/hdmi.h>
+#include <linux/moduleparam.h>
 #include <linux/soc/amlogic/meson-canvas.h>
+#include <linux/soc/amlogic/meson-vdec-sideband.h>
 
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
@@ -24,6 +26,7 @@
 #include "meson_crtc.h"
 #include "meson_dovi.h"
 #include "meson_encoder_hdmi.h"
+#include "meson_overlay.h"
 #include "meson_plane.h"
 #include "meson_registers.h"
 #include "meson_venc.h"
@@ -35,12 +38,26 @@
 #define MESON_G12A_VIU_OFFSET		0x5ec0
 #define MESON_HDR10PLUS_PAYLOAD_LEN	27
 #define MESON_HDR10PLUS_VSIF_LEN	31
+#define MESON_AUTO_DOVI_MISS_LIMIT	3
+
+static bool auto_dovi = true;
+module_param(auto_dovi, bool, 0644);
+MODULE_PARM_DESC(auto_dovi,
+		 "Automatically enable Dolby Vision and HDR10+ from VDEC sideband metadata (default: Y)");
+
+static bool hdr10plus_prefer_dv;
+module_param(hdr10plus_prefer_dv, bool, 0644);
+MODULE_PARM_DESC(hdr10plus_prefer_dv,
+		 "Convert HDR10+ to Dolby Vision Profile 8.1 even on HDR10+ sinks (default: N)");
 
 /* CRTC definition */
 
 struct meson_crtc_state {
 	struct drm_crtc_state base;
 	enum meson_dovi_output_mode dovi_mode;
+	enum meson_dovi_output_mode effective_dovi_mode;
+	bool auto_dovi_active;
+	u8 auto_dovi_miss_cnt;
 	struct drm_property_blob *dovi_rpu;
 	struct drm_property_blob *hdr10plus_meta;
 };
@@ -53,7 +70,15 @@ meson_crtc_get_dovi_mode(const struct drm_crtc_state *state)
 	if (!IS_ENABLED(CONFIG_DRM_MESON_DOVI) || !state)
 		return MESON_DOVI_MODE_OFF;
 
-	return to_meson_crtc_state(state)->dovi_mode;
+	return to_meson_crtc_state(state)->effective_dovi_mode;
+}
+
+bool meson_crtc_is_auto_dovi(const struct drm_crtc_state *state)
+{
+	if (!IS_ENABLED(CONFIG_DRM_MESON_DOVI) || !state)
+		return false;
+
+	return to_meson_crtc_state(state)->auto_dovi_active;
 }
 
 struct meson_crtc {
@@ -140,6 +165,9 @@ static struct drm_crtc_state *meson_crtc_duplicate_state(struct drm_crtc *crtc)
 
 	__drm_atomic_helper_crtc_duplicate_state(crtc, &copy->base);
 	copy->dovi_mode = old->dovi_mode;
+	copy->effective_dovi_mode = old->effective_dovi_mode;
+	copy->auto_dovi_active = old->auto_dovi_active;
+	copy->auto_dovi_miss_cnt = old->auto_dovi_miss_cnt;
 	copy->dovi_rpu = old->dovi_rpu ? drm_property_blob_get(old->dovi_rpu) : NULL;
 	copy->hdr10plus_meta = old->hdr10plus_meta ?
 			       drm_property_blob_get(old->hdr10plus_meta) : NULL;
@@ -316,6 +344,8 @@ static void meson_g12a_crtc_atomic_disable(struct drm_crtc *crtc,
 	priv->viu.vd2_enabled = false;
 	priv->viu.vd2_commit = false;
 	priv->viu.vd2_afbc = false;
+	priv->viu.vd2_auto_el = false;
+	priv->viu.vd2_disable_pending = false;
 	if (priv->has_vd2_canvas) {
 		writel_relaxed(0, priv->io_base + _REG(VD2_BLEND_SRC_CTRL));
 		writel_relaxed(0, priv->io_base + _REG(VD2_IF0_GEN_REG + 0x17b0));
@@ -418,77 +448,281 @@ static void meson_crtc_pack_hdr10plus_vsif(const u8 *payload,
 	vsif[3] = (u8)(-sum);
 }
 
+void meson_crtc_resolve_auto_dovi(struct drm_crtc *crtc,
+				  struct drm_atomic_commit *state,
+				  struct drm_crtc_state *old_crtc_state,
+				  struct drm_crtc_state *new_crtc_state)
+{
+	struct meson_crtc *meson_crtc = to_meson_crtc(crtc);
+	struct meson_drm *priv = meson_crtc->priv;
+	struct meson_crtc_state *old_m = to_meson_crtc_state(old_crtc_state);
+	struct meson_crtc_state *new_m = to_meson_crtc_state(new_crtc_state);
+	struct drm_plane_state *new_vd1 = NULL;
+	const struct drm_plane_state *vd1_state = NULL;
+	const struct meson_vdec_frame_meta *meta = NULL;
+	enum meson_dovi_output_mode auto_dv_mode;
+	bool sink_hdr10plus;
+	bool vd1_active;
+
+	if (!IS_ENABLED(CONFIG_DRM_MESON_DOVI)) {
+		new_m->effective_dovi_mode = MESON_DOVI_MODE_OFF;
+		new_m->auto_dovi_active = false;
+		new_m->auto_dovi_miss_cnt = 0;
+		return;
+	}
+
+	/* Explicit UAPI DOVI_MODE always takes precedence */
+	if (new_m->dovi_mode != MESON_DOVI_MODE_OFF) {
+		new_m->effective_dovi_mode = new_m->dovi_mode;
+		new_m->auto_dovi_active = false;
+		new_m->auto_dovi_miss_cnt = 0;
+		return;
+	}
+
+	if (!auto_dovi || !new_crtc_state->active || !priv->dovi) {
+		new_m->effective_dovi_mode = MESON_DOVI_MODE_OFF;
+		new_m->auto_dovi_active = false;
+		new_m->auto_dovi_miss_cnt = 0;
+		return;
+	}
+
+	auto_dv_mode = meson_dovi_select_auto_mode(priv);
+	sink_hdr10plus = meson_encoder_hdmi_supports_hdr10plus(priv);
+
+	/* Explicit 27-byte HDR10PLUS_METADATA auto-promotes on DV-only sinks */
+	if (new_m->hdr10plus_meta) {
+		if (auto_dv_mode != MESON_DOVI_MODE_OFF &&
+		    (!sink_hdr10plus || hdr10plus_prefer_dv)) {
+			new_m->effective_dovi_mode = auto_dv_mode;
+			new_m->auto_dovi_active = true;
+			new_m->auto_dovi_miss_cnt = 0;
+		} else {
+			new_m->effective_dovi_mode = MESON_DOVI_MODE_OFF;
+			new_m->auto_dovi_active = false;
+			new_m->auto_dovi_miss_cnt = 0;
+		}
+		return;
+	}
+
+	if (priv->overlay_plane) {
+		new_vd1 = drm_atomic_get_new_plane_state(state,
+							 priv->overlay_plane);
+		vd1_state = new_vd1 ? new_vd1 : priv->overlay_plane->state;
+	}
+
+	vd1_active = vd1_state && vd1_state->crtc == crtc && vd1_state->fb;
+	if (!vd1_active) {
+		new_m->effective_dovi_mode = MESON_DOVI_MODE_OFF;
+		new_m->auto_dovi_active = false;
+		new_m->auto_dovi_miss_cnt = 0;
+		return;
+	}
+
+	meta = meson_overlay_get_sideband(vd1_state);
+	if (meta && meta->hdr_kind == MESON_VDEC_HDR_DOVI_RPU) {
+		new_m->effective_dovi_mode = auto_dv_mode;
+		new_m->auto_dovi_active = (auto_dv_mode != MESON_DOVI_MODE_OFF);
+		new_m->auto_dovi_miss_cnt = 0;
+		return;
+	}
+
+	if (meta && meta->hdr_kind == MESON_VDEC_HDR_HDR10PLUS_T35) {
+		if (auto_dv_mode != MESON_DOVI_MODE_OFF &&
+		    (!sink_hdr10plus || hdr10plus_prefer_dv)) {
+			new_m->effective_dovi_mode = auto_dv_mode;
+			new_m->auto_dovi_active = true;
+			new_m->auto_dovi_miss_cnt = 0;
+		} else {
+			new_m->effective_dovi_mode = MESON_DOVI_MODE_OFF;
+			new_m->auto_dovi_active = false;
+			new_m->auto_dovi_miss_cnt = 0;
+		}
+		return;
+	}
+
+	/*
+	 * Hold auto-DV across transient SEI-less seek frames (3-frame
+	 * hysteresis) and across non-VD1 commits (e.g. OSD updates while
+	 * paused) to prevent HDMI modeset bounces.
+	 */
+	if (old_m->auto_dovi_active && auto_dv_mode != MESON_DOVI_MODE_OFF) {
+		if (!new_vd1) {
+			new_m->effective_dovi_mode = old_m->effective_dovi_mode;
+			new_m->auto_dovi_active = true;
+			new_m->auto_dovi_miss_cnt = old_m->auto_dovi_miss_cnt;
+			return;
+		}
+		if (old_m->auto_dovi_miss_cnt < MESON_AUTO_DOVI_MISS_LIMIT) {
+			new_m->effective_dovi_mode = old_m->effective_dovi_mode;
+			new_m->auto_dovi_active = true;
+			new_m->auto_dovi_miss_cnt =
+				old_m->auto_dovi_miss_cnt + 1;
+			return;
+		}
+	}
+
+	new_m->effective_dovi_mode = MESON_DOVI_MODE_OFF;
+	new_m->auto_dovi_active = false;
+	new_m->auto_dovi_miss_cnt = 0;
+}
+
+static bool meson_crtc_build_auto_rpu(struct meson_drm *priv,
+				      const struct meson_crtc_state *mstate,
+				      const struct meson_vdec_frame_meta *vd1_meta,
+				      const u8 **rpu_out, size_t *rpu_len_out)
+{
+	struct meson_dovi_ctx *dovi = priv->dovi;
+	struct meson_dovi_hdr10plus_md *md = &dovi->hdr10plus_md;
+	const u8 *t35;
+	int rlen;
+
+	if (mstate->hdr10plus_meta) {
+		rlen = meson_dovi_hdr10plus_vsif27_to_rpu(&dovi->hdr10plus_ctx,
+							  mstate->hdr10plus_meta->data,
+							  dovi->hdr10plus_rpu,
+							  sizeof(dovi->hdr10plus_rpu));
+		if (rlen > 0) {
+			*rpu_out = dovi->hdr10plus_rpu;
+			*rpu_len_out = (size_t)rlen;
+		}
+		return false;
+	}
+
+	if (vd1_meta && vd1_meta->hdr_kind == MESON_VDEC_HDR_DOVI_RPU) {
+		*rpu_out = meson_vdec_frame_meta_payload(vd1_meta);
+		*rpu_len_out = vd1_meta->payload_len;
+		return false;
+	}
+
+	if (vd1_meta && vd1_meta->hdr_kind == MESON_VDEC_HDR_HDR10PLUS_T35) {
+		t35 = meson_vdec_frame_meta_payload(vd1_meta);
+		if (!meson_dovi_hdr10plus_parse_t35(t35, vd1_meta->payload_len,
+						    md)) {
+			md->has_mdcv = vd1_meta->has_mdcv;
+			md->min_lum_10000 = vd1_meta->min_lum_10000;
+			md->max_lum = vd1_meta->max_lum;
+			md->source_min_pq = vd1_meta->source_min_pq;
+			md->source_max_pq = vd1_meta->source_max_pq;
+			md->has_cll = vd1_meta->has_cll;
+			md->max_cll = vd1_meta->max_cll;
+			md->max_fall = vd1_meta->max_fall;
+
+			rlen = meson_dovi_hdr10plus_to_rpu(&dovi->hdr10plus_ctx,
+							   md,
+							   dovi->hdr10plus_rpu,
+							   sizeof(dovi->hdr10plus_rpu));
+			if (rlen > 0) {
+				*rpu_out = dovi->hdr10plus_rpu;
+				*rpu_len_out = (size_t)rlen;
+			}
+		}
+		return false;
+	}
+
+	/* Hysteresis hold frame: keep previous DV state latched */
+	return true;
+}
+
 static void meson_crtc_atomic_flush(struct drm_crtc *crtc,
 				    struct drm_atomic_commit *state)
 {
 	struct meson_crtc *meson_crtc = to_meson_crtc(crtc);
 	struct meson_drm *priv = meson_crtc->priv;
+	const struct meson_vdec_frame_meta *vd1_meta = NULL;
 
 	priv->viu.osd1_commit = true;
 	priv->viu.vd1_commit = true;
 	priv->viu.vd2_commit = true;
 
+	if (priv->overlay_plane && priv->overlay_plane->state &&
+	    priv->overlay_plane->state->crtc == crtc &&
+	    priv->overlay_plane->state->fb)
+		vd1_meta = meson_overlay_get_sideband(priv->overlay_plane->state);
+
 	if (priv->dovi && crtc->state) {
 		struct meson_crtc_state *mstate = to_meson_crtc_state(crtc->state);
-		const u8 *rpu = mstate->dovi_rpu ? mstate->dovi_rpu->data : NULL;
-		size_t rpu_len = mstate->dovi_rpu ? mstate->dovi_rpu->length : 0;
-		u32 disp_w = crtc->state->mode.hdisplay;
-		u32 disp_h = crtc->state->mode.vdisplay;
-		u32 bl_w = (priv->viu.vd1_enabled && priv->viu.vpp_line_in_length) ?
-			   priv->viu.vpp_line_in_length : disp_w;
-		u32 bl_h = (priv->viu.vd1_enabled && priv->viu.vpp_pic_in_height) ?
-			   priv->viu.vpp_pic_in_height : disp_h;
-		bool el_en = priv->viu.vd2_enabled;
-		bool el_half = el_en &&
-			(priv->viu.vd2_width * 2 <= bl_w ||
-			 priv->viu.vd2_height * 2 <= bl_h);
-		u8 vsif[32];
-		size_t vsif_len = 0;
-		bool needs_vsync = false;
-		int ret;
+		enum meson_dovi_output_mode eff_mode = mstate->effective_dovi_mode;
+		const u8 *rpu = NULL;
+		size_t rpu_len = 0;
+		bool hold_auto_frame = false;
 
-		ret = meson_dovi_prepare_frame(priv, mstate->dovi_mode,
-					       rpu, rpu_len, disp_w, disp_h,
-					       el_en, el_half,
-					       vsif, &vsif_len,
-					       &needs_vsync);
-		if (ret) {
-			dev_warn_ratelimited(priv->dev,
-					     "dovi: prepare_frame failed (%d)\n",
-					     ret);
-		} else {
-			if (vsif_len > 0 &&
-			    vsif_len <= sizeof(priv->dovi->last_vsi)) {
-				if (!priv->dovi->vsi_sent ||
-				    priv->dovi->last_vsi_len != vsif_len ||
-				    memcmp(priv->dovi->last_vsi, vsif,
-					   vsif_len) != 0) {
-					meson_encoder_hdmi_update_vsi(priv,
-								      vsif,
-								      vsif_len);
-					memcpy(priv->dovi->last_vsi, vsif,
-					       vsif_len);
-					priv->dovi->last_vsi_len = vsif_len;
-					priv->dovi->vsi_sent = true;
+		if (mstate->dovi_rpu) {
+			rpu = mstate->dovi_rpu->data;
+			rpu_len = mstate->dovi_rpu->length;
+		} else if (eff_mode != MESON_DOVI_MODE_OFF &&
+			   mstate->auto_dovi_active) {
+			hold_auto_frame = meson_crtc_build_auto_rpu(priv,
+								    mstate,
+								    vd1_meta,
+								    &rpu,
+								    &rpu_len);
+		}
+
+		if (!hold_auto_frame) {
+			u32 disp_w = crtc->state->mode.hdisplay;
+			u32 disp_h = crtc->state->mode.vdisplay;
+			u32 bl_w = (priv->viu.vd1_enabled &&
+				    priv->viu.vpp_line_in_length) ?
+				   priv->viu.vpp_line_in_length : disp_w;
+			u32 bl_h = (priv->viu.vd1_enabled &&
+				    priv->viu.vpp_pic_in_height) ?
+				   priv->viu.vpp_pic_in_height : disp_h;
+			bool el_en = priv->viu.vd2_enabled;
+			bool el_half = el_en &&
+				(priv->viu.vd2_width * 2 <= bl_w ||
+				 priv->viu.vd2_height * 2 <= bl_h);
+			u8 vsif[32];
+			size_t vsif_len = 0;
+			bool needs_vsync = false;
+			int ret;
+
+			ret = meson_dovi_prepare_frame(priv, eff_mode,
+						       rpu, rpu_len,
+						       disp_w, disp_h,
+						       el_en, el_half,
+						       vsif, &vsif_len,
+						       &needs_vsync);
+			if (ret) {
+				dev_warn_ratelimited(priv->dev,
+						     "dovi: prepare_frame failed (%d)\n",
+						     ret);
+			} else {
+				if (vsif_len > 0 &&
+				    vsif_len <= sizeof(priv->dovi->last_vsi)) {
+					if (!priv->dovi->vsi_sent ||
+					    priv->dovi->last_vsi_len != vsif_len ||
+					    memcmp(priv->dovi->last_vsi, vsif,
+						   vsif_len) != 0) {
+						meson_encoder_hdmi_update_vsi(priv,
+									      vsif,
+									      vsif_len);
+						memcpy(priv->dovi->last_vsi, vsif,
+						       vsif_len);
+						priv->dovi->last_vsi_len = vsif_len;
+						priv->dovi->vsi_sent = true;
+					}
+					priv->hdr10plus_vsi_sent = false;
+				} else if (priv->dovi->vsi_sent) {
+					if (!mstate->hdr10plus_meta)
+						meson_encoder_hdmi_update_vsi(priv,
+									      NULL, 0);
+					priv->dovi->vsi_sent = false;
+					priv->dovi->last_vsi_len = 0;
 				}
-				priv->hdr10plus_vsi_sent = false;
-			} else if (priv->dovi->vsi_sent) {
-				if (!mstate->hdr10plus_meta)
-					meson_encoder_hdmi_update_vsi(priv, NULL, 0);
-				priv->dovi->vsi_sent = false;
-				priv->dovi->last_vsi_len = 0;
-			}
 
-			if (needs_vsync && drm_crtc_vblank_get(crtc) == 0) {
-				unsigned long flags;
-				bool dup;
+				if (needs_vsync && drm_crtc_vblank_get(crtc) == 0) {
+					unsigned long flags;
+					bool dup;
 
-				spin_lock_irqsave(&crtc->dev->event_lock, flags);
-				dup = meson_crtc->dovi_vblank_ref;
-				meson_crtc->dovi_vblank_ref = true;
-				spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
-				if (dup)
-					drm_crtc_vblank_put(crtc);
+					spin_lock_irqsave(&crtc->dev->event_lock,
+							  flags);
+					dup = meson_crtc->dovi_vblank_ref;
+					meson_crtc->dovi_vblank_ref = true;
+					spin_unlock_irqrestore(&crtc->dev->event_lock,
+							       flags);
+					if (dup)
+						drm_crtc_vblank_put(crtc);
+				}
 			}
 		}
 	}
@@ -502,19 +736,43 @@ static void meson_crtc_atomic_flush(struct drm_crtc *crtc,
 		const struct drm_property_blob *new_blob =
 			to_meson_crtc_state(crtc->state)->hdr10plus_meta;
 
-		if (new_blob &&
-		    meson_crtc_get_dovi_mode(crtc->state) == MESON_DOVI_MODE_OFF) {
-			if (!priv->hdr10plus_vsi_sent || old_blob != new_blob) {
+		if (meson_crtc_get_dovi_mode(crtc->state) == MESON_DOVI_MODE_OFF) {
+			if (new_blob) {
+				if (!priv->hdr10plus_vsi_sent ||
+				    old_blob != new_blob) {
+					u8 vsif[MESON_HDR10PLUS_VSIF_LEN];
+
+					meson_crtc_pack_hdr10plus_vsif(new_blob->data,
+								       vsif);
+					meson_encoder_hdmi_update_vsi(priv, vsif,
+								      sizeof(vsif));
+					priv->hdr10plus_vsi_sent = true;
+				}
+			} else if (auto_dovi && vd1_meta &&
+				   vd1_meta->hdr_kind == MESON_VDEC_HDR_HDR10PLUS_T35 &&
+				   meson_encoder_hdmi_supports_hdr10plus(priv)) {
+				struct meson_dovi_hdr10plus_md md;
+				const u8 *t35 =
+					meson_vdec_frame_meta_payload(vd1_meta);
+				u8 vsif27[MESON_HDR10PLUS_PAYLOAD_LEN];
 				u8 vsif[MESON_HDR10PLUS_VSIF_LEN];
 
-				meson_crtc_pack_hdr10plus_vsif(new_blob->data,
-							       vsif);
-				meson_encoder_hdmi_update_vsi(priv, vsif,
-							      sizeof(vsif));
-				priv->hdr10plus_vsi_sent = true;
+				if (!meson_dovi_hdr10plus_parse_t35(t35,
+								    vd1_meta->payload_len,
+								    &md) &&
+				    !meson_dovi_hdr10plus_pack_vsif27(&md,
+								      vsif27)) {
+					meson_crtc_pack_hdr10plus_vsif(vsif27,
+								       vsif);
+					meson_encoder_hdmi_update_vsi(priv, vsif,
+								      sizeof(vsif));
+					priv->hdr10plus_vsi_sent = true;
+				}
+			} else if (priv->hdr10plus_vsi_sent) {
+				meson_encoder_hdmi_update_vsi(priv, NULL, 0);
+				priv->hdr10plus_vsi_sent = false;
 			}
 		} else if (priv->hdr10plus_vsi_sent) {
-			meson_encoder_hdmi_update_vsi(priv, NULL, 0);
 			priv->hdr10plus_vsi_sent = false;
 		}
 	}
@@ -686,9 +944,22 @@ static void meson_crtc_commit_vd2_el(struct meson_drm *priv,
 {
 	u32 h_end, v_end;
 
-	if (!priv->has_vd2_canvas || !priv->viu.vd2_enabled ||
-	    !priv->viu.vd2_commit)
+	if (!priv->has_vd2_canvas || !priv->viu.vd2_commit)
 		return;
+
+	if (!priv->viu.vd2_enabled) {
+		if (priv->viu.vd2_disable_pending) {
+			writel_relaxed(0, priv->io_base + _REG(VD2_BLEND_SRC_CTRL));
+			writel_relaxed(0, priv->io_base + meson_crtc->viu_offset +
+				       _REG(VD2_IF0_GEN_REG));
+			writel_relaxed(0, priv->io_base + _REG(VD2_AFBC_ENABLE));
+			writel_relaxed(0, priv->io_base + _REG(VD2_AFBCD1_MISC_CTRL));
+			priv->viu.vd2_disable_pending = false;
+		}
+		priv->viu.vd2_commit = false;
+		return;
+	}
+	priv->viu.vd2_disable_pending = false;
 
 	if (priv->viu.vd2_afbc) {
 		writel_relaxed(0, priv->io_base + meson_crtc->viu_offset +

@@ -71,7 +71,33 @@ static bool meson_dovi_mode_needs_bus_reneg(enum meson_dovi_output_mode mode)
 static int meson_mode_config_atomic_check(struct drm_device *dev,
 					  struct drm_atomic_commit *state)
 {
+	struct meson_drm *priv = dev->dev_private;
 	int ret;
+
+	if (priv && priv->overlay_plane) {
+		struct drm_plane_state *new_vd1 =
+			drm_atomic_get_new_plane_state(state,
+						       priv->overlay_plane);
+
+		if (new_vd1) {
+			struct drm_plane_state *old_vd1 =
+				drm_atomic_get_old_plane_state(state,
+							       priv->overlay_plane);
+			struct drm_crtc *target_crtc = new_vd1->crtc ?
+				new_vd1->crtc :
+				(old_vd1 ? old_vd1->crtc : NULL);
+
+			meson_overlay_refresh_sideband(new_vd1);
+			if (target_crtc) {
+				struct drm_crtc_state *cs =
+					drm_atomic_get_crtc_state(state,
+								  target_crtc);
+
+				if (IS_ERR(cs))
+					return PTR_ERR(cs);
+			}
+		}
+	}
 
 	ret = drm_atomic_helper_check_modeset(dev, state);
 	if (ret)
@@ -85,10 +111,14 @@ static int meson_mode_config_atomic_check(struct drm_device *dev,
 
 		for_each_oldnew_crtc_in_state(state, crtc, old_crtc_state,
 					      new_crtc_state, i) {
-			enum meson_dovi_output_mode old_m =
-				meson_crtc_get_dovi_mode(old_crtc_state);
-			enum meson_dovi_output_mode new_m =
-				meson_crtc_get_dovi_mode(new_crtc_state);
+			enum meson_dovi_output_mode old_m;
+			enum meson_dovi_output_mode new_m;
+
+			meson_crtc_resolve_auto_dovi(crtc, state,
+						     old_crtc_state,
+						     new_crtc_state);
+			old_m = meson_crtc_get_dovi_mode(old_crtc_state);
+			new_m = meson_crtc_get_dovi_mode(new_crtc_state);
 
 			/*
 			 * Switching across Dolby Vision wire-format boundaries
@@ -102,6 +132,9 @@ static int meson_mode_config_atomic_check(struct drm_device *dev,
 			    (old_crtc_state->active ||
 			     new_crtc_state->active)) {
 				new_crtc_state->mode_changed = true;
+				if (meson_crtc_is_auto_dovi(old_crtc_state) ||
+				    meson_crtc_is_auto_dovi(new_crtc_state))
+					state->allow_modeset = true;
 				need_recheck = true;
 			}
 		}

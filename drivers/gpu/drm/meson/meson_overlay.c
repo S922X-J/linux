@@ -6,6 +6,8 @@
  */
 
 #include <linux/bitfield.h>
+#include <linux/kref.h>
+#include <linux/soc/amlogic/meson-vdec-sideband.h>
 
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
@@ -165,6 +167,178 @@ struct meson_overlay {
 	struct meson_drm *priv;
 };
 #define to_meson_overlay(x) container_of(x, struct meson_overlay, base)
+
+struct meson_overlay_plane_state {
+	struct drm_plane_state base;
+	struct meson_vdec_frame_meta *sideband_meta;
+};
+
+#define to_meson_overlay_plane_state(x) \
+	container_of(x, struct meson_overlay_plane_state, base)
+
+void meson_overlay_refresh_sideband(struct drm_plane_state *plane_state)
+{
+	struct meson_overlay_plane_state *mstate;
+	struct drm_framebuffer *fb;
+	struct drm_gem_dma_object *gem;
+
+	if (!plane_state)
+		return;
+
+	mstate = to_meson_overlay_plane_state(plane_state);
+	meson_vdec_sideband_put(mstate->sideband_meta);
+	mstate->sideband_meta = NULL;
+
+	fb = plane_state->fb;
+	if (!fb || !plane_state->crtc)
+		return;
+
+	gem = drm_fb_dma_get_gem_obj(fb, 0);
+	if (!gem || !gem->base.import_attach)
+		return;
+
+	mstate->sideband_meta =
+		meson_vdec_sideband_get(gem->dma_addr + fb->offsets[0],
+					gem->base.size);
+}
+
+const struct meson_vdec_frame_meta *
+meson_overlay_get_sideband(const struct drm_plane_state *plane_state)
+{
+	if (!plane_state)
+		return NULL;
+
+	return to_meson_overlay_plane_state(plane_state)->sideband_meta;
+}
+
+static void meson_overlay_reset(struct drm_plane *plane)
+{
+	struct meson_overlay_plane_state *mstate;
+
+	if (plane->state) {
+		mstate = to_meson_overlay_plane_state(plane->state);
+		meson_vdec_sideband_put(mstate->sideband_meta);
+		__drm_atomic_helper_plane_destroy_state(plane->state);
+		kfree(mstate);
+		plane->state = NULL;
+	}
+
+	mstate = kzalloc_obj(*mstate);
+	if (!mstate)
+		return;
+
+	__drm_atomic_helper_plane_reset(plane, &mstate->base);
+}
+
+static struct drm_plane_state *
+meson_overlay_duplicate_state(struct drm_plane *plane)
+{
+	struct meson_overlay_plane_state *old, *copy;
+
+	if (WARN_ON(!plane->state))
+		return NULL;
+
+	old = to_meson_overlay_plane_state(plane->state);
+	copy = kzalloc_obj(*copy);
+	if (!copy)
+		return NULL;
+
+	__drm_atomic_helper_plane_duplicate_state(plane, &copy->base);
+	if (old->sideband_meta) {
+		kref_get(&old->sideband_meta->ref);
+		copy->sideband_meta = old->sideband_meta;
+	}
+	return &copy->base;
+}
+
+static void meson_overlay_destroy_state(struct drm_plane *plane,
+					struct drm_plane_state *state)
+{
+	struct meson_overlay_plane_state *mstate =
+		to_meson_overlay_plane_state(state);
+
+	meson_vdec_sideband_put(mstate->sideband_meta);
+	__drm_atomic_helper_plane_destroy_state(state);
+	kfree(mstate);
+}
+
+static void meson_overlay_setup_vd2_auto_el(struct meson_drm *priv,
+					    const struct meson_vdec_el_buf *el)
+{
+	u32 src_x = el->crop_x;
+	u32 src_y = el->crop_y;
+	u32 src_w = el->crop_w ? el->crop_w : el->coded_w;
+	u32 src_h = el->crop_h ? el->crop_h : el->coded_h;
+	u32 afbc_left = round_down(src_x, 32);
+	u32 afbc_right = round_up(src_x + src_w, 32);
+	u32 afbc_top = round_down(src_y, 4);
+	u32 afbc_bottom = round_up(src_y + src_h, 4);
+	u32 afbc_hsize_in = round_up(el->coded_w, 32);
+	u32 afbc_vsize_in = round_up(el->coded_h, 4);
+	u32 afbc_mode = AFBC_MIF_URGENT(3) |
+			AFBC_HOLD_LINE_NUM(8) |
+			AFBC_BURST_LEN(2) |
+			AFBC_SCATTER_MODE;
+	u32 def_color = AFBC_DEF_COLOR_Y(1023);
+
+	if (el->is_10bit) {
+		afbc_mode |= AFBC_COMPBITS_YUV(AFBC_COMPBITS_10BIT);
+		def_color |= AFBC_DEF_COLOR_U(512) | AFBC_DEF_COLOR_V(512);
+	} else {
+		afbc_mode |= AFBC_BLK_MEM_MODE;
+		def_color |= AFBC_DEF_COLOR_U(128) | AFBC_DEF_COLOR_V(128);
+	}
+
+	priv->viu.vd2_width = src_w;
+	priv->viu.vd2_height = src_h;
+	priv->viu.vd2_afbc = true;
+	priv->viu.vd2_afbc_mode = afbc_mode;
+	priv->viu.vd2_afbc_en = 0x1600 | AFBC_DEC_ENABLE;
+	priv->viu.vd2_afbc_conv_ctrl = AFBC_CONV_LBUF_LEN(256);
+	priv->viu.vd2_afbc_dec_def_color = def_color;
+	priv->viu.vd2_afbc_vd_cfmt_ctrl = AFBC_CVFMT_PHASE0_ALWAYS_EN |
+					  AFBC_HORZ_Y_C_RATIO(1) |
+					  AFBC_HORZ_FMT_EN |
+					  AFBC_VERT_RPT_LINE0 |
+					  AFBC_VERT_INITIAL_PHASE(12) |
+					  AFBC_VERT_PHASE_STEP(8) |
+					  AFBC_VERT_FMT_EN;
+	priv->viu.vd2_afbc_size_in = AFBC_HSIZE_IN(afbc_hsize_in) |
+				     AFBC_VSIZE_IN(afbc_vsize_in);
+	priv->viu.vd2_afbc_size_out = AFBC_HSIZE_OUT(afbc_right - afbc_left) |
+				      AFBC_VSIZE_OUT(afbc_bottom - afbc_top);
+	priv->viu.vd2_afbc_vd_cfmt_w =
+		AFBC_VD_H_WIDTH(afbc_right - afbc_left) |
+		AFBC_VD_V_WIDTH((afbc_right - afbc_left) / 2);
+	priv->viu.vd2_afbc_vd_cfmt_h =
+		AFBC_VD_HEIGHT((afbc_bottom - afbc_top) / 2);
+	priv->viu.vd2_afbc_mif_hor_scope =
+		AFBC_MIF_BLK_BGN_H(afbc_left / 32) |
+		AFBC_MIF_BLK_END_H((afbc_right / 32) - 1);
+	priv->viu.vd2_afbc_mif_ver_scope =
+		AFBC_MIF_BLK_BGN_V(afbc_top / 4) |
+		AFBC_MIF_BLK_END_V((afbc_bottom / 4) - 1);
+	priv->viu.vd2_afbc_pixel_hor_scope =
+		AFBC_DEC_PIXEL_BGN_H(src_x - afbc_left) |
+		AFBC_DEC_PIXEL_END_H(src_x + src_w - 1 - afbc_left);
+	priv->viu.vd2_afbc_pixel_ver_scope =
+		AFBC_DEC_PIXEL_BGN_V(src_y - afbc_top) |
+		AFBC_DEC_PIXEL_END_V(src_y + src_h - 1 - afbc_top);
+
+	priv->viu.vd2_if0_gen_reg = 0;
+	priv->viu.vd2_if0_gen_reg2 = 0;
+	priv->viu.vd2_if0_canvas0 = 0;
+	priv->viu.viu_vd2_fmt_ctrl = 0;
+	priv->viu.viu_vd2_fmt_w = VD_H_WIDTH(src_w) |
+				  VD_V_WIDTH(DIV_ROUND_UP(src_w, 2));
+	priv->viu.vd2_planes = 1;
+	priv->viu.vd2_addr0 = el->paddr;
+	priv->viu.vd2_afbc_head_addr = el->paddr >> 4;
+	priv->viu.vd2_afbc_body_addr = 0;
+	priv->viu.vd2_enabled = true;
+	priv->viu.vd2_auto_el = true;
+	priv->viu.vd2_disable_pending = false;
+}
 
 #define FRAC_16_16(mult, div)    (((mult) << 16) / (div))
 
@@ -559,6 +733,8 @@ static void meson_overlay_atomic_update(struct drm_plane *plane,
 									   plane);
 	struct drm_framebuffer *fb = new_state->fb;
 	struct meson_drm *priv = meson_overlay->priv;
+	const struct meson_vdec_frame_meta *meta =
+		meson_overlay_get_sideband(new_state);
 	struct drm_gem_dma_object *gem;
 	unsigned long flags;
 	bool interlace_mode;
@@ -744,6 +920,27 @@ static void meson_overlay_atomic_update(struct drm_plane *plane,
 
 	priv->viu.vd1_enabled = true;
 
+	if (priv->has_vd2_canvas) {
+		bool explicit_vd2 = priv->vd2_plane && priv->vd2_plane->state &&
+				    priv->vd2_plane->state->fb;
+		const struct meson_vdec_el_buf *el =
+			(meta && !explicit_vd2 &&
+			 meson_crtc_get_dovi_mode(new_state->crtc->state) !=
+			 MESON_DOVI_MODE_OFF) ? meta->el_buf : NULL;
+
+		if (el && el->paddr && el->coded_w && el->coded_h) {
+			meson_overlay_setup_vd2_auto_el(priv, el);
+		} else if (!explicit_vd2 && priv->viu.vd2_auto_el) {
+			priv->viu.vd2_enabled = false;
+			priv->viu.vd2_afbc = false;
+			priv->viu.vd2_auto_el = false;
+			priv->viu.vd2_disable_pending = true;
+			priv->viu.vd2_commit = true;
+			priv->viu.vd2_width = 0;
+			priv->viu.vd2_height = 0;
+		}
+	}
+
 	spin_unlock_irqrestore(&priv->drm->event_lock, flags);
 
 	DRM_DEBUG_DRIVER("\n");
@@ -755,6 +952,7 @@ static void meson_overlay_atomic_disable(struct drm_plane *plane,
 	struct meson_overlay *meson_overlay = to_meson_overlay(plane);
 	struct meson_drm *priv = meson_overlay->priv;
 	unsigned long flags;
+	bool disable_auto_vd2 = false;
 
 	DRM_DEBUG_DRIVER("\n");
 
@@ -762,6 +960,16 @@ static void meson_overlay_atomic_disable(struct drm_plane *plane,
 	priv->viu.vd1_enabled = false;
 	priv->viu.vd1_commit = false;
 	priv->viu.vd1_afbc = false;
+	if (priv->viu.vd2_auto_el || priv->viu.vd2_disable_pending) {
+		priv->viu.vd2_enabled = false;
+		priv->viu.vd2_commit = false;
+		priv->viu.vd2_afbc = false;
+		priv->viu.vd2_auto_el = false;
+		priv->viu.vd2_disable_pending = false;
+		priv->viu.vd2_width = 0;
+		priv->viu.vd2_height = 0;
+		disable_auto_vd2 = true;
+	}
 	spin_unlock_irqrestore(&priv->drm->event_lock, flags);
 
 	/* Disable VD1 */
@@ -770,9 +978,13 @@ static void meson_overlay_atomic_disable(struct drm_plane *plane,
 		writel_relaxed(0, priv->io_base + _REG(VD1_BLEND_SRC_CTRL));
 		writel_relaxed(0, priv->io_base + _REG(VD1_IF0_GEN_REG + 0x17b0));
 		writel_relaxed(0, priv->io_base + _REG(VD1_AFBCD0_MISC_CTRL));
-		if (!priv->has_vd2_canvas) {
+		if (!priv->has_vd2_canvas || disable_auto_vd2) {
 			writel_relaxed(0, priv->io_base + _REG(VD2_BLEND_SRC_CTRL));
 			writel_relaxed(0, priv->io_base + _REG(VD2_IF0_GEN_REG + 0x17b0));
+			if (disable_auto_vd2) {
+				writel_relaxed(0, priv->io_base + _REG(VD2_AFBC_ENABLE));
+				writel_relaxed(0, priv->io_base + _REG(VD2_AFBCD1_MISC_CTRL));
+			}
 		}
 	} else {
 		writel_bits_relaxed(VPP_VD1_POSTBLEND | VPP_VD1_PREBLEND, 0,
@@ -839,9 +1051,9 @@ static const struct drm_plane_funcs meson_overlay_funcs = {
 	.update_plane		= drm_atomic_helper_update_plane,
 	.disable_plane		= drm_atomic_helper_disable_plane,
 	.destroy		= drm_plane_cleanup,
-	.reset			= drm_atomic_helper_plane_reset,
-	.atomic_duplicate_state = drm_atomic_helper_plane_duplicate_state,
-	.atomic_destroy_state	= drm_atomic_helper_plane_destroy_state,
+	.reset			= meson_overlay_reset,
+	.atomic_duplicate_state = meson_overlay_duplicate_state,
+	.atomic_destroy_state	= meson_overlay_destroy_state,
 	.format_mod_supported   = meson_overlay_format_mod_supported,
 };
 
@@ -914,6 +1126,8 @@ static void meson_vd2_atomic_disable(struct drm_plane *plane,
 	priv->viu.vd2_enabled = false;
 	priv->viu.vd2_commit = false;
 	priv->viu.vd2_afbc = false;
+	priv->viu.vd2_auto_el = false;
+	priv->viu.vd2_disable_pending = false;
 	priv->viu.vd2_width = 0;
 	priv->viu.vd2_height = 0;
 	spin_unlock_irqrestore(&priv->drm->event_lock, flags);
@@ -1180,6 +1394,8 @@ static void meson_vd2_atomic_update(struct drm_plane *plane,
 	}
 
 	priv->viu.vd2_enabled = true;
+	priv->viu.vd2_auto_el = false;
+	priv->viu.vd2_disable_pending = false;
 	spin_unlock_irqrestore(&priv->drm->event_lock, flags);
 }
 

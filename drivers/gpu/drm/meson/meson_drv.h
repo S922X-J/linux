@@ -165,6 +165,8 @@ struct meson_drm {
 		bool vd2_enabled;
 		bool vd2_commit;
 		bool vd2_afbc;
+		bool vd2_auto_el;
+		bool vd2_disable_pending;
 		unsigned int vd2_planes;
 		u32 vd2_width;
 		u32 vd2_height;
